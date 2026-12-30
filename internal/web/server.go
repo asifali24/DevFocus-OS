@@ -1,0 +1,754 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"devfocus-os/internal/state"
+	"devfocus-os/internal/topics"
+)
+
+// Server exposes the DevFocus OS Control API and Web Dashboard on both
+// http://127.0.0.1:8788 and https://www.youtube.com/__devfocus__/.
+type Server struct {
+	store     *state.Store
+	proxyAddr string
+	mux       *http.ServeMux
+}
+
+// New creates a new Control API & Dashboard HTTP handler.
+func New(store *state.Store, proxyAddr string) *Server {
+	if proxyAddr == "" {
+		proxyAddr = store.Config().ProxyAddr
+	}
+	if proxyAddr == "" {
+		proxyAddr = state.DefaultProxyAddr
+	}
+	s := &Server{
+		store:     store,
+		proxyAddr: proxyAddr,
+		mux:       http.NewServeMux(),
+	}
+
+	// Dashboard UI & YouTube-only Proxy Auto-Config (PAC)
+	s.mux.HandleFunc("/", s.handleDashboard)
+	s.mux.HandleFunc("/proxy.pac", s.handleProxyPAC)
+	s.mux.HandleFunc("/__devfocus__", s.handleDashboard)
+	s.mux.HandleFunc("/__devfocus__/", s.handleDashboard)
+
+	// API routes (both local control port and same-origin YouTube mount)
+	for _, prefix := range []string{"/api", "/__devfocus_api__"} {
+		s.mux.HandleFunc(prefix+"/status", s.handleStatus)
+		s.mux.HandleFunc(prefix+"/rules", s.handleRules)
+		s.mux.HandleFunc(prefix+"/free/start", s.handleFreeStart)
+		s.mux.HandleFunc(prefix+"/free/stop", s.handleFreeStop)
+		s.mux.HandleFunc(prefix+"/unlock", s.handleUnlock)
+		s.mux.HandleFunc(prefix+"/config", s.handleConfig)
+		s.mux.HandleFunc(prefix+"/password", s.handlePassword)
+		s.mux.HandleFunc(prefix+"/setup-password", s.handleSetupPassword)
+	}
+
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !isAllowedOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden origin"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.mux.ServeHTTP(w, r)
+}
+
+func isAllowedOrigin(r *http.Request) bool {
+	origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
+	if origin == "" {
+		return true
+	}
+	if strings.HasPrefix(origin, "http://127.0.0.1:") ||
+		strings.HasPrefix(origin, "http://localhost:") ||
+		origin == "https://www.youtube.com" ||
+		origin == "https://youtube.com" ||
+		origin == "https://m.youtube.com" ||
+		origin == "https://music.youtube.com" {
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	q := r.URL.Query()
+	if q.Get("active") == "1" {
+		if q.Get("nondev") == "1" {
+			s.store.TouchNonDevActivity()
+		} else {
+			s.store.TouchActivity()
+			s.store.PauseNonDevActivity()
+		}
+	} else if q.Get("active") == "0" {
+		s.store.PauseNonDevActivity()
+	}
+	writeJSON(w, http.StatusOK, s.store.Status())
+}
+
+func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"builtinTopics": topics.BuiltinTopics,
+		"noiseKeywords": topics.NoiseExclusionKeywords,
+		"status":        s.store.Status(),
+	})
+}
+
+func (s *Server) handleFreeStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	snap, err := s.store.StartFreeSession()
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleFreeStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	snap, err := s.store.StopFreeSession()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleUnlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+		Minutes  int64  `json:"minutes"`
+		StartNow bool   `json:"startNow"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	snap, err := s.store.UnlockExtraTime(req.Password, req.Minutes, req.StartNow)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Password          string                `json:"password"`
+		DailyLimitMinutes int64                 `json:"dailyLimitMinutes"`
+		AutoPauseMinutes  int64                 `json:"autoPauseMinutes"`
+		Filter            topics.FilterSettings `json:"filter"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	snap, err := s.store.UpdateConfig(req.Password, req.DailyLimitMinutes, req.AutoPauseMinutes, req.Filter)
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	if err := s.store.ChangePassword(req.CurrentPassword, req.NewPassword); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSetupPassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	if err := s.store.SetInitialPassword(req.Password); err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.store.Status())
+}
+
+func (s *Server) handleProxyPAC(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	proxyAddr := s.proxyAddr
+	if proxyAddr == "" {
+		proxyAddr = state.DefaultProxyAddr
+	}
+	pac := `function FindProxyForURL(url, host) {
+  host = (host || "").toLowerCase();
+  if (
+    host === "youtube.com" ||
+    host === "www.youtube.com" ||
+    host === "m.youtube.com" ||
+    host === "music.youtube.com" ||
+    host === "youtu.be" ||
+    host === "www.youtube-nocookie.com"
+  ) {
+    return "PROXY ` + proxyAddr + `";
+  }
+  return "DIRECT";
+}
+`
+	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(pac))
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/" && r.URL.Path != "/__devfocus__" && r.URL.Path != "/__devfocus__/" {
+		http.NotFound(w, r)
+		return
+	}
+	apiPrefix := "/api"
+	if strings.HasPrefix(r.URL.Path, "/__devfocus__") {
+		apiPrefix = "/__devfocus_api__"
+	}
+	page := strings.ReplaceAll(dashboardHTML, "__API_PREFIX__", apiPrefix)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(page))
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+const dashboardHTML = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DevFocus OS — Control Dashboard</title>
+<style>
+  :root {
+    --bg: #020617; --card: #0f172a; --card2: #1e293b; --border: rgba(148,163,184,0.2);
+    --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --green: #22c55e; --amber: #f59e0b; --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
+  .title { font-size: 24px; font-weight: 800; letter-spacing: -0.02em; }
+  .sub { font-size: 13px; color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px;
+    border-radius: 999px; font-size: 13px; font-weight: 700;
+    background: rgba(34,197,94,0.14); color: #4ade80; border: 1px solid rgba(34,197,94,0.35);
+  }
+  .pill.free { background: rgba(245,158,11,0.14); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-bottom: 20px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 20px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 16px; font-weight: 700; }
+  .big-timer { font-size: 38px; font-weight: 800; font-variant-numeric: tabular-nums; margin: 8px 0 4px; }
+  .bar-bg { height: 10px; background: var(--card2); border-radius: 999px; overflow: hidden; margin: 12px 0; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.3s; }
+  .bar-fill.low { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+  .stats-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
+  .stat { background: var(--card2); border-radius: 12px; padding: 12px; text-align: center; }
+  .stat .v { font-size: 20px; font-weight: 800; color: var(--accent); }
+  .stat .k { font-size: 11px; color: var(--muted); }
+  .btn {
+    padding: 10px 16px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card2); color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: #0284c7; border-color: #38bdf8; }
+  .btn.amber { background: #b45309; border-color: #f59e0b; }
+  .btn.green { background: #15803d; border-color: #22c55e; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  input, select, textarea {
+    width: 100%; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card2); color: var(--text); font-size: 13px; margin-bottom: 10px;
+  }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .msg { font-size: 13px; min-height: 20px; margin-top: 6px; }
+  .msg.ok { color: #4ade80; }
+  .msg.err { color: #f87171; }
+  .topics-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin: 10px 0 16px; }
+  .topic-item {
+    display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px;
+    background: var(--card2); border: 1px solid var(--border); font-size: 12px; cursor: pointer;
+  }
+  .topic-item input { width: auto; margin: 0; }
+  .toggles { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
+  .toggles label { display: inline-flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; cursor: pointer; }
+  .toggles input { width: auto; margin: 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .tag.allow { background: rgba(34,197,94,0.15); color: #4ade80; }
+  .tag.block { background: rgba(239,68,68,0.15); color: #f87171; }
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="title">DevFocus OS</div>
+      <div class="sub">System-Wide YouTube Focus Proxy · All Browsers &amp; Incognito Protected</div>
+    </div>
+    <div id="mode-pill" class="pill">● DevFocus Active</div>
+  </header>
+
+  <div id="setup-card" class="card" style="display:none;margin-bottom:20px;border-color:rgba(245,158,11,0.65);background:rgba(120,53,15,0.22);">
+    <h2>🔐 First-Run Setup: Create Your Master Password</h2>
+    <div class="sub" style="margin-bottom:12px;">Set your Master Password now (minimum 6 characters). Required to unlock extra non-dev time beyond 2h/day, change rules, or uninstall DevFocus OS.</div>
+    <div class="row-2">
+      <div><label>Master Password</label><input id="setup-p1" type="password" placeholder="Create password (min 6 chars)" /></div>
+      <div><label>Confirm Master Password</label><input id="setup-p2" type="password" placeholder="Confirm password" /></div>
+    </div>
+    <button id="setup-btn" class="btn primary">Lock With Master Password</button>
+    <div id="setup-msg" class="msg"></div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Daily Non-Dev Allowance (2h/day)</h2>
+      <div id="timer-val" class="big-timer">--:--:--</div>
+      <div id="timer-sub" class="sub">Loading...</div>
+      <div class="bar-bg"><div id="budget-bar" class="bar-fill" style="width:100%"></div></div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;">
+        <button id="toggle-free-btn" class="btn amber">Start Free / Other Mode</button>
+        <a href="https://www.youtube.com" target="_blank" class="btn" style="text-decoration:none;">Open YouTube</a>
+      </div>
+      <div id="free-msg" class="msg"></div>
+    </div>
+
+    <div class="card">
+      <h2>Unlock Extra Time (Master Password)</h2>
+      <div class="sub" style="margin-bottom:12px;">Once your 2-hour daily allowance is exhausted, only your Master Password can grant extra time.</div>
+      <label>Master Password</label>
+      <input id="unlock-pwd" type="password" placeholder="Enter Master Password" />
+      <label>Extra Time to Grant Today</label>
+      <select id="unlock-mins">
+        <option value="15">+15 minutes</option>
+        <option value="30" selected>+30 minutes</option>
+        <option value="60">+60 minutes</option>
+        <option value="120">+120 minutes</option>
+      </select>
+      <button id="unlock-btn" class="btn primary" style="width:100%;">Unlock &amp; Start Free Mode</button>
+      <div id="unlock-msg" class="msg"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:20px;">
+    <h2>Today's Protection Summary</h2>
+    <div class="stats-row">
+      <div class="stat"><div id="stat-blocked" class="v">0</div><div class="k">Non-Dev Videos Blocked</div></div>
+      <div class="stat"><div id="stat-allowed" class="v">0</div><div class="k">Dev Videos Allowed</div></div>
+      <div class="stat"><div id="stat-ads" class="v">0</div><div class="k">YouTube Ads Stripped</div></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:20px;">
+    <h2>Topic Packs &amp; Protection Rules (Master Password Required to Save)</h2>
+    <div class="row-2">
+      <div>
+        <label>Daily Non-Dev Allowance (minutes)</label>
+        <input id="cfg-limit" type="number" min="0" max="720" value="120" />
+      </div>
+      <div>
+        <label>Auto-Pause Free Mode After Idle (minutes)</label>
+        <input id="cfg-idle" type="number" min="1" max="120" value="5" />
+      </div>
+    </div>
+
+    <div class="toggles">
+      <label><input id="t-shorts" type="checkbox" checked /> Block YouTube Shorts</label>
+      <label><input id="t-endscreen" type="checkbox" checked /> Filter Endscreen</label>
+      <label><input id="t-comments" type="checkbox" /> Hide Comments</label>
+      <label><input id="t-ads" type="checkbox" checked /> Block YouTube Ads</label>
+      <label><input id="t-noise" type="checkbox" checked /> Exclude Gaming/Noise Collisions</label>
+      <label><input id="t-pill" type="checkbox" checked /> Show Floating Pill</label>
+    </div>
+
+    <label>15 Built-in Programming &amp; CS Topic Packs</label>
+    <div id="topics-grid" class="topics-grid"></div>
+
+    <div class="row-2">
+      <div>
+        <label>Custom Topics (comma-separated — quick add below)</label>
+        <input id="cfg-custom" type="text" placeholder="e.g. Kafka, Razorpay, gRPC, Solidity" />
+        <div id="quick-topics" style="display:flex;flex-wrap:wrap;gap:6px;margin:-4px 0 12px;"></div>
+      </div>
+      <div>
+        <label>Trusted Channels Whitelist (comma-separated — quick add below)</label>
+        <input id="cfg-channels" type="text" placeholder="e.g. ByteByteGo, NeetCode, Telusko" />
+        <div id="quick-channels" style="display:flex;flex-wrap:wrap;gap:6px;margin:-4px 0 12px;"></div>
+      </div>
+    </div>
+
+    <label>Master Password (Required to Save Changes)</label>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <input id="cfg-pwd" type="password" placeholder="Enter Master Password to apply settings" style="flex:1;margin:0;" />
+      <button id="save-cfg-btn" class="btn primary">Save Settings</button>
+    </div>
+    <div id="cfg-msg" class="msg"></div>
+  </div>
+
+  <div class="card" style="margin-bottom:20px;">
+    <h2>Change Master Password</h2>
+    <div class="row-2">
+      <div>
+        <label>Current Master Password</label>
+        <input id="pw-cur" type="password" placeholder="Current password" />
+      </div>
+      <div>
+        <label>New Master Password (min 6 chars)</label>
+        <input id="pw-new" type="password" placeholder="New password" />
+      </div>
+    </div>
+    <button id="pw-btn" class="btn">Update Password</button>
+    <div id="pw-msg" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <h2>Recent YouTube Filtering Log</h2>
+    <table>
+      <thead><tr><th>Time</th><th>Status</th><th>Video / Title</th><th>Channel</th><th>Reason</th></tr></thead>
+      <tbody id="log-body"><tr><td colspan="5" style="color:var(--muted);">No YouTube video checks yet today.</td></tr></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+(function () {
+  var API = '__API_PREFIX__';
+  var builtinTopics = [];
+  var currentStatus = null;
+  var formPopulated = false;
+
+  var QUICK_TOPICS = ['Kafka', 'Microservices', 'Redis', 'PostgreSQL', 'gRPC', 'Spring AI', 'Golang', 'GraphQL', 'WebRTC', 'LangChain'];
+  var QUICK_CHANNELS = ['ByteByteGo', 'NeetCode', 'Fireship', 'Hussein Nasser', 'Telusko', 'take U forward', 'Java Brains', 'Amigoscode'];
+
+  function renderQuickChips(containerId, inputId, items) {
+    var box = document.getElementById(containerId);
+    if (!box) return;
+    box.textContent = '';
+    items.forEach(function (label) {
+      var chip = document.createElement('button');
+      chip.type = 'button';
+      chip.textContent = '+ ' + label;
+      chip.style.cssText = 'padding:4px 9px;border-radius:999px;border:1px solid rgba(56,189,248,0.35);background:rgba(30,41,59,0.85);color:#cbd5e1;font-size:11px;cursor:pointer;';
+      chip.addEventListener('click', function () {
+        var inp = document.getElementById(inputId);
+        var cur = inp.value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+        if (!cur.some(function (x) { return x.toLowerCase() === label.toLowerCase(); })) {
+          cur.push(label);
+          inp.value = cur.join(', ');
+        }
+      });
+      box.appendChild(chip);
+    });
+  }
+  renderQuickChips('quick-topics', 'cfg-custom', QUICK_TOPICS);
+  renderQuickChips('quick-channels', 'cfg-channels', QUICK_CHANNELS);
+
+  function fmtHMS(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    var h = Math.floor(sec / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+  }
+
+  function renderTopics(disabledList) {
+    var grid = document.getElementById('topics-grid');
+    grid.textContent = '';
+    var disabled = {};
+    (disabledList || []).forEach(function (id) { disabled[id] = true; });
+    builtinTopics.forEach(function (t) {
+      var lbl = document.createElement('label');
+      lbl.className = 'topic-item';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = t.id;
+      cb.checked = !disabled[t.id];
+      var span = document.createElement('span');
+      span.textContent = t.name;
+      lbl.appendChild(cb);
+      lbl.appendChild(span);
+      grid.appendChild(lbl);
+    });
+  }
+
+  function populateForm(s) {
+    document.getElementById('cfg-limit').value = Math.round((s.dailyLimitSeconds || 7200) / 60);
+    document.getElementById('cfg-idle').value = Math.round((s.autoPauseIdleSeconds || 300) / 60);
+    var f = s.filter || {};
+    document.getElementById('t-shorts').checked = Boolean(f.hideShorts);
+    document.getElementById('t-endscreen').checked = Boolean(f.hideEndscreen);
+    document.getElementById('t-comments').checked = Boolean(f.hideComments);
+    document.getElementById('t-ads').checked = Boolean(f.blockAds);
+    document.getElementById('t-noise').checked = Boolean(f.excludeGamingNoise);
+    document.getElementById('t-pill').checked = Boolean(f.showStatusPill);
+    document.getElementById('cfg-custom').value = (f.customTopics || []).filter(function (x) { return x.enabled; }).map(function (x) { return x.label; }).join(', ');
+    document.getElementById('cfg-channels').value = (f.trustedChannels || []).filter(function (x) { return x.enabled; }).map(function (x) { return x.name; }).join(', ');
+    renderTopics(f.disabledBuiltinTopics || []);
+    formPopulated = true;
+  }
+
+  function renderStatus(s) {
+    currentStatus = s;
+    document.getElementById('setup-card').style.display = s.passwordConfigured ? 'none' : 'block';
+    var isFree = !s.filteringActive;
+    var pill = document.getElementById('mode-pill');
+    pill.textContent = isFree ? '● Free / Other Mode Active' : '● DevFocus Active (Strict)';
+    pill.className = isFree ? 'pill free' : 'pill';
+
+    document.getElementById('timer-val').textContent = fmtHMS(s.remainingSeconds);
+    var usedMin = Math.floor((s.usedSeconds || 0) / 60);
+    var totalMin = Math.floor((s.totalBudgetSeconds || 7200) / 60);
+    document.getElementById('timer-sub').textContent = 'Used ' + usedMin + 'm of ' + totalMin + 'm today (' + s.date + ')';
+
+    var pct = s.totalBudgetSeconds > 0 ? Math.max(0, Math.min(100, (s.remainingSeconds / s.totalBudgetSeconds) * 100)) : 0;
+    var bar = document.getElementById('budget-bar');
+    bar.style.width = pct + '%';
+    bar.className = pct < 20 ? 'bar-fill low' : 'bar-fill';
+
+    var btn = document.getElementById('toggle-free-btn');
+    if (isFree) {
+      btn.textContent = 'Stop Free Mode & Return to DevFocus';
+      btn.className = 'btn green';
+      btn.disabled = false;
+    } else if (s.remainingSeconds > 0) {
+      btn.textContent = 'Start Free / Other Mode';
+      btn.className = 'btn amber';
+      btn.disabled = false;
+    } else {
+      btn.textContent = 'Daily 2h Limit Exhausted (Use Password Unlock →)';
+      btn.className = 'btn';
+      btn.disabled = true;
+    }
+
+    document.getElementById('stat-blocked').textContent = s.videosBlockedToday || 0;
+    document.getElementById('stat-allowed').textContent = s.videosAllowedToday || 0;
+    document.getElementById('stat-ads').textContent = s.adsBlockedToday || 0;
+
+    var tbody = document.getElementById('log-body');
+    tbody.textContent = '';
+    var list = s.recentActivity || [];
+    if (!list.length) {
+      var tr = document.createElement('tr');
+      var td = document.createElement('td');
+      td.colSpan = 5;
+      td.style.color = 'var(--muted)';
+      td.textContent = 'No YouTube video checks yet today.';
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    } else {
+      list.forEach(function (item) {
+        var tr = document.createElement('tr');
+        var tdTime = document.createElement('td'); tdTime.textContent = item.timestamp;
+        var tdTag = document.createElement('td');
+        var span = document.createElement('span');
+        span.className = 'tag ' + (item.allow ? 'allow' : 'block');
+        span.textContent = item.allow ? 'ALLOWED' : 'BLOCKED';
+        tdTag.appendChild(span);
+        var tdTitle = document.createElement('td'); tdTitle.textContent = item.title || '-';
+        var tdCh = document.createElement('td'); tdCh.textContent = item.channel || '-';
+        var tdR = document.createElement('td'); tdR.textContent = item.matchedBy ? (item.reason + ' (' + item.matchedBy + ')') : item.reason;
+        tr.appendChild(tdTime); tr.appendChild(tdTag); tr.appendChild(tdTitle); tr.appendChild(tdCh); tr.appendChild(tdR);
+        tbody.appendChild(tr);
+      });
+    }
+
+    if (!formPopulated && builtinTopics.length) {
+      populateForm(s);
+    }
+  }
+
+  function refresh() {
+    fetch(API + '/status').then(function (r) { return r.json(); }).then(renderStatus).catch(function () {});
+  }
+
+  fetch(API + '/rules').then(function (r) { return r.json(); }).then(function (d) {
+    builtinTopics = d.builtinTopics || [];
+    if (d.status) renderStatus(d.status);
+  });
+  setInterval(refresh, 2000);
+
+  document.getElementById('toggle-free-btn').addEventListener('click', function () {
+    var msg = document.getElementById('free-msg');
+    msg.textContent = '';
+    var ep = (currentStatus && !currentStatus.filteringActive) ? '/free/stop' : '/free/start';
+    fetch(API + ep, { method: 'POST' })
+      .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Failed'; return; }
+        renderStatus(res.d);
+      });
+  });
+
+  document.getElementById('unlock-btn').addEventListener('click', function () {
+    var msg = document.getElementById('unlock-msg');
+    msg.textContent = '';
+    fetch(API + '/unlock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        password: document.getElementById('unlock-pwd').value,
+        minutes: Number(document.getElementById('unlock-mins').value),
+        startNow: true
+      })
+    }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Unlock failed'; return; }
+        document.getElementById('unlock-pwd').value = '';
+        msg.className = 'msg ok';
+        msg.textContent = 'Unlocked! Extra time granted and Free Mode started.';
+        renderStatus(res.d);
+      });
+  });
+
+  document.getElementById('save-cfg-btn').addEventListener('click', function () {
+    var msg = document.getElementById('cfg-msg');
+    msg.textContent = '';
+    var disabled = [];
+    document.querySelectorAll('#topics-grid input[type="checkbox"]').forEach(function (cb) {
+      if (!cb.checked) disabled.push(cb.value);
+    });
+    var customTopics = document.getElementById('cfg-custom').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean).map(function (s) {
+      return { id: s.toLowerCase(), label: s, enabled: true };
+    });
+    var trustedChannels = document.getElementById('cfg-channels').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean).map(function (s) {
+      return { id: s.toLowerCase(), name: s, enabled: true };
+    });
+
+    fetch(API + '/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        password: document.getElementById('cfg-pwd').value,
+        dailyLimitMinutes: Number(document.getElementById('cfg-limit').value),
+        autoPauseMinutes: Number(document.getElementById('cfg-idle').value),
+        filter: {
+          disabledBuiltinTopics: disabled,
+          customTopics: customTopics,
+          trustedChannels: trustedChannels,
+          hideShorts: document.getElementById('t-shorts').checked,
+          hideEndscreen: document.getElementById('t-endscreen').checked,
+          hideComments: document.getElementById('t-comments').checked,
+          blockAds: document.getElementById('t-ads').checked,
+          excludeGamingNoise: document.getElementById('t-noise').checked,
+          showStatusPill: document.getElementById('t-pill').checked
+        }
+      })
+    }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Save failed'; return; }
+        document.getElementById('cfg-pwd').value = '';
+        msg.className = 'msg ok';
+        msg.textContent = 'Settings saved and applied live!';
+        renderStatus(res.d);
+      });
+  });
+
+  document.getElementById('setup-btn').addEventListener('click', function () {
+    var msg = document.getElementById('setup-msg');
+    msg.textContent = '';
+    var p1 = document.getElementById('setup-p1').value;
+    var p2 = document.getElementById('setup-p2').value;
+    if (p1.length < 6) { msg.className = 'msg err'; msg.textContent = 'Password must be at least 6 characters.'; return; }
+    if (p1 !== p2) { msg.className = 'msg err'; msg.textContent = 'Passwords do not match.'; return; }
+    fetch(API + '/setup-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: p1 })
+    }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Failed'; return; }
+        document.getElementById('setup-p1').value = '';
+        document.getElementById('setup-p2').value = '';
+        renderStatus(res.d);
+      });
+  });
+
+  document.getElementById('pw-btn').addEventListener('click', function () {
+    var msg = document.getElementById('pw-msg');
+    msg.textContent = '';
+    fetch(API + '/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currentPassword: document.getElementById('pw-cur').value,
+        newPassword: document.getElementById('pw-new').value
+      })
+    }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Failed'; return; }
+        document.getElementById('pw-cur').value = '';
+        document.getElementById('pw-new').value = '';
+        msg.className = 'msg ok';
+        msg.textContent = 'Master Password updated!';
+      });
+  });
+})();
+</script>
+</body>
+</html>
+`

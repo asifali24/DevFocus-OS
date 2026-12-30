@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>DevFocus OS</title>
+  <organization>com.asif.devfocus-os</organization>
+  <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+  <options customize="never" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64,x86_64"/>
+  <welcome file="welcome.html" mime-type="text/html"/>
+  <conclusion file="conclusion.html" mime-type="text/html"/>
+  <choices-outline>
+    <line choice="default">
+      <line choice="com.asif.devfocus-os.pkg"/>
+    </line>
+  </choices-outline>
+  <choice id="default"/>
+  <choice id="com.asif.devfocus-os.pkg" visible="false">
+    <pkg-ref id="com.asif.devfocus-os.pkg"/>
+  </choice>
+  <pkg-ref id="com.asif.devfocus-os.pkg" version="1.4.2" onConclusion="none">DevFocus-OS-component.pkg</pkg-ref>
+</installer-gui-script>

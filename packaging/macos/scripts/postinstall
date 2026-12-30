@@ -1,0 +1,100 @@
+#!/bin/bash
+set -euo pipefail
+
+BIN="/usr/local/bin/devfocus-os"
+APP="/Applications/DevFocus OS.app"
+AGENT_PLIST="/Library/LaunchAgents/com.asif.devfocus-os.ui.plist"
+AGENT_LABEL="com.asif.devfocus-os.ui"
+DATA_DIR="/var/db/devfocus-os"
+LOG="/var/log/devfocus-os-install.log"
+
+exec >> "$LOG" 2>&1
+echo "=== DevFocus OS postinstall started: $(date) ==="
+
+chmod 755 "$BIN"
+chown root:wheel "$BIN"
+
+if [ -d "$APP" ]; then
+  chown -R root:wheel "$APP"
+  chmod 755 "$APP/Contents/MacOS/DevFocusOSMenuBar"
+fi
+
+CONSOLE_USER=$(stat -f "%Su" /dev/console 2>/dev/null || echo "")
+CONSOLE_UID=""
+if [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+  CONSOLE_UID=$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")
+fi
+
+# Check if a Master Password is already configured (e.g., upgrade install)
+HAS_PASSWORD=0
+if [ -f "$DATA_DIR/config.json" ] && grep -q '"passwordHash": "pbkdf2_sha256' "$DATA_DIR/config.json" 2>/dev/null; then
+  HAS_PASSWORD=1
+fi
+
+INIT_PWD=""
+if [ "$HAS_PASSWORD" -eq 0 ] && [ -n "$CONSOLE_UID" ]; then
+  for attempt in 1 2 3; do
+    PWD1=$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript \
+      -e 'text returned of (display dialog "Create a Master Password for DevFocus OS (minimum 6 characters).\n\nThis password is required to unlock extra non-dev YouTube time beyond 2h/day, change settings, or uninstall." with title "DevFocus OS Setup" default answer "" with hidden answer buttons {"Set Later in GUI", "Next"} default button "Next")' \
+      2>/dev/null || echo "")
+    if [ -z "$PWD1" ]; then
+      break
+    fi
+    if [ "${#PWD1}" -lt 6 ]; then
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript \
+        -e 'display dialog "Password must be at least 6 characters. Please try again." with title "DevFocus OS Setup" buttons {"OK"} default button "OK"' \
+        >/dev/null 2>&1 || true
+      continue
+    fi
+    PWD2=$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript \
+      -e 'text returned of (display dialog "Confirm your DevFocus OS Master Password:" with title "DevFocus OS Setup" default answer "" with hidden answer buttons {"Cancel", "Confirm"} default button "Confirm")' \
+      2>/dev/null || echo "")
+    if [ "$PWD1" = "$PWD2" ]; then
+      INIT_PWD="$PWD1"
+      break
+    else
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript \
+        -e 'display dialog "Passwords did not match. Please try again." with title "DevFocus OS Setup" buttons {"OK"} default button "OK"' \
+        >/dev/null 2>&1 || true
+    fi
+  done
+fi
+
+# Run non-interactive OS installation (Root CA trust + LaunchDaemon + System Proxy)
+DEVFOCUS_INIT_PASSWORD="$INIT_PWD" "$BIN" install --non-interactive --data-dir "$DATA_DIR"
+unset INIT_PWD
+
+# Install LaunchAgent so the Menu Bar timer (next to battery) auto-starts on login
+cat > "$AGENT_PLIST" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.asif.devfocus-os.ui</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/DevFocus OS.app/Contents/MacOS/DevFocusOSMenuBar</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>3</integer>
+</dict>
+</plist>
+EOF
+chown root:wheel "$AGENT_PLIST"
+chmod 644 "$AGENT_PLIST"
+
+# Start the Menu Bar GUI immediately for the logged-in user
+sleep 1
+if [ -n "$CONSOLE_UID" ]; then
+  /bin/launchctl bootout "gui/$CONSOLE_UID/$AGENT_LABEL" >/dev/null 2>&1 || true
+  /bin/launchctl bootstrap "gui/$CONSOLE_UID" "$AGENT_PLIST" >/dev/null 2>&1 || \
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$APP" >/dev/null 2>&1 || true
+fi
+
+echo "=== DevFocus OS postinstall finished: $(date) ==="
+exit 0

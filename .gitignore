@@ -1,0 +1,17 @@
+# Compiled binaries & macOS installer artifacts
+bin/
+build/
+dist/
+.dev-data/
+
+# OS & editor files
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Never commit local CA keys or state
+*.key
+*.crt
+config.json
+state.json
