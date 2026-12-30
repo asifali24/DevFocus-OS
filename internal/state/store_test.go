@@ -120,3 +120,64 @@ func TestBudgetLifecycleAndPasswordUnlock(t *testing.T) {
 		t.Fatalf("expected clean midnight reset, got active=%v rem=%d used=%d", snapNext.FilteringActive, snapNext.RemainingSeconds, snapNext.UsedSeconds)
 	}
 }
+
+func TestPersistedLockoutAndAntiSpoofTimer(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.Local)
+	store.SetNowFunc(func() time.Time { return now })
+
+	// Enforce 8-char minimum password length
+	if err := store.SetInitialPassword("short6"); err == nil {
+		t.Fatal("expected 6-char password to be rejected under 8-char policy")
+	}
+	if err := store.SetInitialPassword("strong-pass-2026"); err != nil {
+		t.Fatalf("SetInitialPassword: %v", err)
+	}
+
+	// Trigger 5 failed password attempts -> 60s lockout persisted to disk
+	for i := 0; i < 5; i++ {
+		if err := store.VerifyMasterPassword("wrong-attempt"); err == nil {
+			t.Fatal("expected wrong password error")
+		}
+	}
+
+	// Simulate daemon restart by reopening store from disk — lockout MUST persist!
+	reopened, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	reopened.SetNowFunc(func() time.Time { return now.Add(10 * time.Second) })
+	if err := reopened.VerifyMasterPassword("strong-pass-2026"); err == nil {
+		t.Fatal("SECURITY FAILURE: persisted brute-force lockout was lost on daemon restart!")
+	}
+
+	// After 61s lockout expires, correct password succeeds and resets lockout level
+	reopened.SetNowFunc(func() time.Time { return now.Add(65 * time.Second) })
+	if err := reopened.VerifyMasterPassword("strong-pass-2026"); err != nil {
+		t.Fatalf("expected valid password after lockout expiry, got: %v", err)
+	}
+
+	// Server-side non-CS hold prevents client heartbeat spoofing from pausing non-CS timer
+	if _, err := reopened.StartFreeSession(); err != nil {
+		t.Fatalf("StartFreeSession: %v", err)
+	}
+	reopened.TouchServerNonDevPlayback()
+	// Attempt spoofed client pause right after loading non-CS video
+	reopened.PauseNonDevActivity()
+	reopened.SetNowFunc(func() time.Time { return now.Add(95 * time.Second) }) // +30s
+	reopened.Tick()
+	if got := reopened.Status().UsedSeconds; got != 30 {
+		t.Fatalf("expected server-side hold to charge 30s despite spoofed PauseNonDevActivity, got %d", got)
+	}
+	// Switching to a verified CS video clears server hold immediately
+	reopened.ClearServerNonDevPlayback()
+	reopened.SetNowFunc(func() time.Time { return now.Add(125 * time.Second) }) // +30s on CS
+	reopened.Tick()
+	if got := reopened.Status().UsedSeconds; got != 30 {
+		t.Fatalf("expected CS video to pause timer at 30s, got %d", got)
+	}
+}

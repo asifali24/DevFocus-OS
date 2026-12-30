@@ -8,6 +8,14 @@ AGENT_LABEL="com.asif.devfocus-os.ui"
 DATA_DIR="/var/db/devfocus-os"
 LOG="/var/log/devfocus-os-install.log"
 
+# Guard against symlink attacks on install log and restrict permissions to root-only
+if [ -L "$LOG" ]; then
+  rm -f "$LOG"
+fi
+touch "$LOG"
+chown root:wheel "$LOG"
+chmod 600 "$LOG"
+
 exec >> "$LOG" 2>&1
 echo "=== DevFocus OS postinstall started: $(date) ==="
 
@@ -35,14 +43,14 @@ INIT_PWD=""
 if [ "$HAS_PASSWORD" -eq 0 ] && [ -n "$CONSOLE_UID" ]; then
   for attempt in 1 2 3; do
     PWD1=$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript \
-      -e 'text returned of (display dialog "Create a Master Password for DevFocus OS (minimum 6 characters).\n\nThis password is required to unlock extra non-dev YouTube time beyond 2h/day, change settings, or uninstall." with title "DevFocus OS Setup" default answer "" with hidden answer buttons {"Set Later in GUI", "Next"} default button "Next")' \
+      -e 'text returned of (display dialog "Create a Master Password for DevFocus OS (minimum 8 characters).\n\nThis password is required to unlock extra non-dev YouTube time beyond 2h/day, change settings, or uninstall." with title "DevFocus OS Setup" default answer "" with hidden answer buttons {"Set Later in GUI", "Next"} default button "Next")' \
       2>/dev/null || echo "")
     if [ -z "$PWD1" ]; then
       break
     fi
-    if [ "${#PWD1}" -lt 6 ]; then
+    if [ "${#PWD1}" -lt 8 ]; then
       /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/osascript \
-        -e 'display dialog "Password must be at least 6 characters. Please try again." with title "DevFocus OS Setup" buttons {"OK"} default button "OK"' \
+        -e 'display dialog "Password must be at least 8 characters. Please try again." with title "DevFocus OS Setup" buttons {"OK"} default button "OK"' \
         >/dev/null 2>&1 || true
       continue
     fi
@@ -60,12 +68,17 @@ if [ "$HAS_PASSWORD" -eq 0 ] && [ -n "$CONSOLE_UID" ]; then
   done
 fi
 
-# Run non-interactive OS installation (Root CA trust + LaunchDaemon + System Proxy)
-DEVFOCUS_INIT_PASSWORD="$INIT_PWD" "$BIN" install --non-interactive --data-dir "$DATA_DIR"
+# Pass initial password over stdin (never via environment variable or argv)
+if [ -n "$INIT_PWD" ]; then
+  printf '%s\n' "$INIT_PWD" | "$BIN" install --non-interactive --password-stdin --data-dir "$DATA_DIR"
+else
+  "$BIN" install --non-interactive --data-dir "$DATA_DIR"
+fi
 unset INIT_PWD
 
-# Install LaunchAgent so the Menu Bar timer (next to battery) auto-starts on login
-cat > "$AGENT_PLIST" <<'EOF'
+# Atomically install LaunchAgent so the Menu Bar timer auto-starts on login
+TMP_PLIST=$(mktemp /Library/LaunchAgents/.devfocus-os-agent.XXXXXX)
+cat > "$TMP_PLIST" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -85,8 +98,9 @@ cat > "$AGENT_PLIST" <<'EOF'
 </dict>
 </plist>
 EOF
-chown root:wheel "$AGENT_PLIST"
-chmod 644 "$AGENT_PLIST"
+chown root:wheel "$TMP_PLIST"
+chmod 644 "$TMP_PLIST"
+mv "$TMP_PLIST" "$AGENT_PLIST"
 
 # Start the Menu Bar GUI immediately for the logged-in user
 sleep 1

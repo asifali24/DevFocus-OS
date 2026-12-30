@@ -2,33 +2,51 @@ package web
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"strings"
 
+	"devfocus-os/internal/cert"
 	"devfocus-os/internal/state"
 	"devfocus-os/internal/topics"
 )
 
+const ClientHeader = "X-DevFocus-Client"
+
 // Server exposes the DevFocus OS Control API and Web Dashboard on both
 // http://127.0.0.1:8788 and https://www.youtube.com/__devfocus__/.
 type Server struct {
-	store     *state.Store
-	proxyAddr string
-	mux       *http.ServeMux
+	store       *state.Store
+	proxyAddr   string
+	controlAddr string
+	controlPort string
+	mux         *http.ServeMux
 }
 
 // New creates a new Control API & Dashboard HTTP handler.
-func New(store *state.Store, proxyAddr string) *Server {
+func New(store *state.Store, proxyAddr, controlAddr string) *Server {
 	if proxyAddr == "" {
 		proxyAddr = store.Config().ProxyAddr
 	}
 	if proxyAddr == "" {
 		proxyAddr = state.DefaultProxyAddr
 	}
+	if controlAddr == "" {
+		controlAddr = store.Config().ControlAddr
+	}
+	if controlAddr == "" {
+		controlAddr = state.DefaultControlAddr
+	}
+	_, port, err := net.SplitHostPort(controlAddr)
+	if err != nil || port == "" {
+		port = "8788"
+	}
 	s := &Server{
-		store:     store,
-		proxyAddr: proxyAddr,
-		mux:       http.NewServeMux(),
+		store:       store,
+		proxyAddr:   proxyAddr,
+		controlAddr: controlAddr,
+		controlPort: port,
+		mux:         http.NewServeMux(),
 	}
 
 	// Dashboard UI & YouTube-only Proxy Auto-Config (PAC)
@@ -40,6 +58,7 @@ func New(store *state.Store, proxyAddr string) *Server {
 	// API routes (both local control port and same-origin YouTube mount)
 	for _, prefix := range []string{"/api", "/__devfocus_api__"} {
 		s.mux.HandleFunc(prefix+"/status", s.handleStatus)
+		s.mux.HandleFunc(prefix+"/heartbeat", s.handleHeartbeat)
 		s.mux.HandleFunc(prefix+"/rules", s.handleRules)
 		s.mux.HandleFunc(prefix+"/free/start", s.handleFreeStart)
 		s.mux.HandleFunc(prefix+"/free/stop", s.handleFreeStop)
@@ -53,28 +72,63 @@ func New(store *state.Store, proxyAddr string) *Server {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if !isAllowedOrigin(r) {
+	// 1. Strict Host header validation (blocks DNS rebinding attacks against 127.0.0.1:8788)
+	if !s.isAllowedHost(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden host"})
+		return
+	}
+	// 2. Strict Origin validation (exact port only — no wildcard localhost ports!)
+	if !s.isAllowedOrigin(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden origin"})
 		return
 	}
+	// 3. CSRF protection on all mutating POST requests
+	if r.Method == http.MethodPost {
+		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-site request blocked"})
+			return
+		}
+		if r.Header.Get(ClientHeader) != "1" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "missing required client header"})
+			return
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	s.mux.ServeHTTP(w, r)
 }
 
-func isAllowedOrigin(r *http.Request) bool {
+func (s *Server) isAllowedHost(r *http.Request) bool {
+	host := strings.ToLower(strings.TrimSpace(r.Host))
+	if host == "" {
+		return false
+	}
+	if strings.HasPrefix(r.URL.Path, "/__devfocus") {
+		return cert.IsAllowedYouTubeHost(host)
+	}
+	return host == "127.0.0.1:"+s.controlPort ||
+		host == "localhost:"+s.controlPort ||
+		host == strings.ToLower(s.controlAddr)
+}
+
+func (s *Server) isAllowedOrigin(r *http.Request) bool {
 	origin := strings.ToLower(strings.TrimSpace(r.Header.Get("Origin")))
 	if origin == "" {
 		return true
 	}
-	if strings.HasPrefix(origin, "http://127.0.0.1:") ||
-		strings.HasPrefix(origin, "http://localhost:") ||
-		origin == "https://www.youtube.com" ||
-		origin == "https://youtube.com" ||
-		origin == "https://m.youtube.com" ||
-		origin == "https://music.youtube.com" {
+	switch origin {
+	case "http://127.0.0.1:" + s.controlPort,
+		"http://localhost:" + s.controlPort,
+		"https://www.youtube.com",
+		"https://youtube.com",
+		"https://m.youtube.com",
+		"https://music.youtube.com":
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -82,15 +136,31 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
-	q := r.URL.Query()
-	if q.Get("active") == "1" {
-		if q.Get("nondev") == "1" {
+	// Pure read-only GET (no state mutation on GET!)
+	writeJSON(w, http.StatusOK, s.store.Status())
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Active bool `json:"active"`
+		NonDev bool `json:"nonDev"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	if req.Active {
+		if req.NonDev {
 			s.store.TouchNonDevActivity()
 		} else {
 			s.store.TouchActivity()
 			s.store.PauseNonDevActivity()
 		}
-	} else if q.Get("active") == "0" {
+	} else {
 		s.store.PauseNonDevActivity()
 	}
 	writeJSON(w, http.StatusOK, s.store.Status())
@@ -259,6 +329,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	page := strings.ReplaceAll(dashboardHTML, "__API_PREFIX__", apiPrefix)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(page))
 }
@@ -356,9 +427,9 @@ const dashboardHTML = `<!DOCTYPE html>
 
   <div id="setup-card" class="card" style="display:none;margin-bottom:20px;border-color:rgba(245,158,11,0.65);background:rgba(120,53,15,0.22);">
     <h2>🔐 First-Run Setup: Create Your Master Password</h2>
-    <div class="sub" style="margin-bottom:12px;">Set your Master Password now (minimum 6 characters). Required to unlock extra non-dev time beyond 2h/day, change rules, or uninstall DevFocus OS.</div>
+    <div class="sub" style="margin-bottom:12px;">Set your Master Password now (minimum 8 characters). Required to unlock extra non-dev time beyond 2h/day, change rules, or uninstall DevFocus OS.</div>
     <div class="row-2">
-      <div><label>Master Password</label><input id="setup-p1" type="password" placeholder="Create password (min 6 chars)" /></div>
+      <div><label>Master Password</label><input id="setup-p1" type="password" placeholder="Create password (min 8 chars)" /></div>
       <div><label>Confirm Master Password</label><input id="setup-p2" type="password" placeholder="Confirm password" /></div>
     </div>
     <button id="setup-btn" class="btn primary">Lock With Master Password</button>
@@ -458,7 +529,7 @@ const dashboardHTML = `<!DOCTYPE html>
         <input id="pw-cur" type="password" placeholder="Current password" />
       </div>
       <div>
-        <label>New Master Password (min 6 chars)</label>
+        <label>New Master Password (min 8 chars)</label>
         <input id="pw-new" type="password" placeholder="New password" />
       </div>
     </div>
@@ -636,7 +707,7 @@ const dashboardHTML = `<!DOCTYPE html>
     var msg = document.getElementById('free-msg');
     msg.textContent = '';
     var ep = (currentStatus && !currentStatus.filteringActive) ? '/free/stop' : '/free/start';
-    fetch(API + ep, { method: 'POST' })
+    fetch(API + ep, { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
       .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
       .then(function (res) {
         if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Failed'; return; }
@@ -649,7 +720,7 @@ const dashboardHTML = `<!DOCTYPE html>
     msg.textContent = '';
     fetch(API + '/unlock', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
       body: JSON.stringify({
         password: document.getElementById('unlock-pwd').value,
         minutes: Number(document.getElementById('unlock-mins').value),
@@ -681,7 +752,7 @@ const dashboardHTML = `<!DOCTYPE html>
 
     fetch(API + '/config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
       body: JSON.stringify({
         password: document.getElementById('cfg-pwd').value,
         dailyLimitMinutes: Number(document.getElementById('cfg-limit').value),
@@ -713,11 +784,11 @@ const dashboardHTML = `<!DOCTYPE html>
     msg.textContent = '';
     var p1 = document.getElementById('setup-p1').value;
     var p2 = document.getElementById('setup-p2').value;
-    if (p1.length < 6) { msg.className = 'msg err'; msg.textContent = 'Password must be at least 6 characters.'; return; }
+    if (p1.length < 8) { msg.className = 'msg err'; msg.textContent = 'Password must be at least 8 characters.'; return; }
     if (p1 !== p2) { msg.className = 'msg err'; msg.textContent = 'Passwords do not match.'; return; }
     fetch(API + '/setup-password', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
       body: JSON.stringify({ password: p1 })
     }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
       .then(function (res) {
@@ -733,7 +804,7 @@ const dashboardHTML = `<!DOCTYPE html>
     msg.textContent = '';
     fetch(API + '/password', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
       body: JSON.stringify({
         currentPassword: document.getElementById('pw-cur').value,
         newPassword: document.getElementById('pw-new').value

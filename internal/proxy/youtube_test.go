@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -109,5 +111,33 @@ func TestExtractInitialPlayerAndInjectNonce(t *testing.T) {
 	}
 	if !strings.Contains(injected, `"builtinTopics"`) {
 		t.Fatal("expected synchronously embedded builtinTopics bootstrap payload")
+	}
+}
+
+func TestProxyRejectsNonYouTubeAndSSRFTargets(t *testing.T) {
+	store, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("state.Open: %v", err)
+	}
+	srv := New(store, nil, nil)
+
+	// Reject arbitrary CONNECT hosts and non-443 ports (prevents SSRF / open proxy abuse)
+	for _, host := range []string{"example.com:443", "127.0.0.1:8788", "169.254.169.254:80", "www.youtube.com:8080"} {
+		req := httptest.NewRequest(http.MethodConnect, "http://"+host, nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for CONNECT %s, got %d", host, rr.Code)
+		}
+	}
+
+	// Reject non-YouTube plain HTTP proxy requests
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8788/api/status", nil)
+	req.Host = "127.0.0.1:8788"
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for plain HTTP SSRF to 127.0.0.1:8788, got %d", rr.Code)
 	}
 }

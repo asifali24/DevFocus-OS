@@ -274,8 +274,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let alert = NSAlert()
         alert.messageText = isInitial ? "Create Master Password" : "Change Master Password"
         alert.informativeText = isInitial
-            ? "Create a Master Password (minimum 6 characters). Required to unlock extra non-dev time, edit rules, or uninstall."
-            : "Enter your current Master Password and a new Master Password (minimum 6 characters)."
+            ? "Create a Master Password (minimum 8 characters). Required to unlock extra non-dev time, edit rules, or uninstall."
+            : "Enter your current Master Password and a new Master Password (minimum 8 characters)."
         alert.addButton(withTitle: isInitial ? "Set Password" : "Update Password")
         alert.addButton(withTitle: "Cancel")
 
@@ -286,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         curField.placeholderString = "Current Master Password"
 
         let newField = NSSecureTextField(frame: NSRect(x: 0, y: 36, width: 300, height: 24))
-        newField.placeholderString = "New Master Password (min 6 chars)"
+        newField.placeholderString = "New Master Password (min 8 chars)"
 
         let confirmField = NSSecureTextField(frame: NSRect(x: 0, y: 4, width: 300, height: 24))
         confirmField.placeholderString = "Confirm New Password"
@@ -304,8 +304,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if alert.runModal() == .alertFirstButtonReturn {
             let p1 = newField.stringValue
             let p2 = confirmField.stringValue
-            if p1.count < 6 {
-                showAlert(title: "Invalid Password", message: "Password must be at least 6 characters.")
+            if p1.count < 8 {
+                showAlert(title: "Invalid Password", message: "Password must be at least 8 characters.")
                 return
             }
             if p1 != p2 {
@@ -393,6 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("1", forHTTPHeaderField: "X-DevFocus-Client")
         if let body = body {
             req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         }

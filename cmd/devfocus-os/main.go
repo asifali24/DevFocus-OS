@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -96,7 +97,7 @@ func runDaemon(args []string) {
 		cAddr = *controlAddr
 	}
 
-	controlHandler := web.New(store, pAddr)
+	controlHandler := web.New(store, pAddr, cAddr)
 	proxyHandler := proxy.New(store, ca, controlHandler)
 
 	controlSrv := &http.Server{
@@ -179,7 +180,7 @@ func runInstall(args []string) {
 	dataDir := fs.String("data-dir", macos.DefaultDataDir, "Root-owned data directory")
 	limitMins := fs.Int64("daily-minutes", 120, "Daily non-dev YouTube allowance in minutes (default 120 = 2 hours)")
 	nonInteractive := fs.Bool("non-interactive", false, "Non-interactive install (used by macOS .pkg installer)")
-	passwordEnv := fs.String("password-env", "DEVFOCUS_INIT_PASSWORD", "Env var containing initial Master Password in non-interactive mode")
+	passwordStdin := fs.Bool("password-stdin", false, "Read initial Master Password from stdin in non-interactive mode")
 	_ = fs.Parse(args)
 
 	if os.Geteuid() != 0 {
@@ -200,7 +201,11 @@ func runInstall(args []string) {
 
 	if !store.Status().PasswordConfigured {
 		if *nonInteractive {
-			initPwd := strings.TrimSpace(os.Getenv(*passwordEnv))
+			var initPwd string
+			if *passwordStdin {
+				line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+				initPwd = strings.TrimRight(line, "\r\n")
+			}
 			if initPwd != "" {
 				if err := store.SetInitialPassword(initPwd); err != nil {
 					log.Fatalf("Failed to set initial password: %v", err)
@@ -216,7 +221,7 @@ func runInstall(args []string) {
 				fmt.Println("ℹ No initial password passed; user will set Master Password on first Dashboard open.")
 			}
 		} else {
-			pwd1, err := macos.ReadPasswordHidden("Create Master Password (min 6 chars): ")
+			pwd1, err := macos.ReadPasswordHidden("Create Master Password (min 8 chars): ")
 			if err != nil {
 				log.Fatalf("Read password: %v", err)
 			}
@@ -246,7 +251,11 @@ func runInstall(args []string) {
 	if err != nil {
 		log.Fatalf("Generate local CA: %v", err)
 	}
-	fmt.Println("✓ Local YouTube-only Root CA ready:", ca.CertPath())
+	if ca.WasRegenerated() {
+		// Remove any legacy unconstrained CA from System Keychain before trusting the Name-Constrained CA
+		macos.UntrustRootCA("")
+	}
+	fmt.Println("✓ Name-Constrained YouTube-only Root CA ready:", ca.CertPath())
 
 	if err := macos.TrustRootCA(ca.CertPath()); err != nil {
 		log.Fatalf("Failed to trust CA in macOS System Keychain: %v", err)
@@ -415,7 +424,7 @@ func runPasswd(args []string) {
 	if err != nil {
 		log.Fatalf("Read password: %v", err)
 	}
-	n1, err := macos.ReadPasswordHidden("New Master Password (min 6 chars): ")
+	n1, err := macos.ReadPasswordHidden("New Master Password (min 8 chars): ")
 	if err != nil {
 		log.Fatalf("Read password: %v", err)
 	}
@@ -463,7 +472,13 @@ func apiPost(url string, payload any, out any) error {
 		bodyReader = bytes.NewReader(raw)
 	}
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	resp, err := client.Post(url, "application/json", bodyReader)
+	req, err := http.NewRequest(http.MethodPost, url, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(web.ClientHeader, "1")
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

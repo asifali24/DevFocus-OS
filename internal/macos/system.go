@@ -174,11 +174,10 @@ func InstallLaunchDaemon(binaryPath, dataDir, proxyAddr, controlAddr string) err
 	// Small settle buffer so sockets close cleanly
 	time.Sleep(300 * time.Millisecond)
 
-	// 2. Write plist owned by root:wheel
-	if err := os.WriteFile(LaunchDaemonPlist, []byte(plist), 0o644); err != nil {
+	// 2. Write plist atomically via CreateTemp owned by root:wheel
+	if err := writeRootFileAtomic(LaunchDaemonPlist, []byte(plist), 0o644); err != nil {
 		return fmt.Errorf("write LaunchDaemon plist: %w", err)
 	}
-	_ = os.Chown(LaunchDaemonPlist, 0, 0)
 
 	// 3. Bootstrap with retry (handles transient launchd EIO during rapid upgrades)
 	var lastErr error
@@ -282,7 +281,7 @@ func ReadPasswordHidden(prompt string) (string, error) {
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
-// CopyBinary installs src binary to dst with root:wheel 0755 permissions.
+// CopyBinary installs src binary to dst atomically with root:wheel 0755 permissions.
 func CopyBinary(src, dst string) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -291,13 +290,43 @@ func CopyBinary(src, dst string) error {
 	if err := os.MkdirAll("/usr/local/bin", 0o755); err != nil {
 		return err
 	}
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o755); err != nil {
-		return fmt.Errorf("write binary: %w", err)
-	}
-	_ = os.Chown(tmp, 0, 0)
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := writeRootFileAtomic(dst, data, 0o755); err != nil {
 		return fmt.Errorf("install binary: %w", err)
 	}
 	return nil
+}
+
+func writeRootFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	dir := "/usr/local/bin"
+	if idx := strings.LastIndex(dst, "/"); idx > 0 {
+		dir = dst[:idx]
+	}
+	f, err := os.CreateTemp(dir, ".devfocus-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	_ = f.Chown(0, 0)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	return os.Rename(tmpName, dst)
 }

@@ -10,22 +10,23 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 )
 
 const (
 	pbkdf2Iterations = 600000
 	pbkdf2KeyLen     = 32
 	saltLen          = 16
-	minPasswordLen   = 6
+	MinPasswordLen   = 8
 )
+
+// ErrLockedOut is returned when too many invalid password attempts occur.
+var ErrLockedOut = errors.New("too many failed password attempts")
 
 // HashPassword derives a salted PBKDF2-HMAC-SHA256 hash encoded as:
 // pbkdf2_sha256$<iterations>$<base64_salt>$<base64_hash>
 func HashPassword(password string) (string, error) {
-	if len(password) < minPasswordLen {
-		return "", fmt.Errorf("password must be at least %d characters", minPasswordLen)
+	if len(password) < MinPasswordLen {
+		return "", fmt.Errorf("password must be at least %d characters", MinPasswordLen)
 	}
 	salt := make([]byte, saltLen)
 	if _, err := rand.Read(salt); err != nil {
@@ -49,7 +50,7 @@ func VerifyPassword(password, encoded string) bool {
 		return false
 	}
 	iters, err := strconv.Atoi(parts[1])
-	if err != nil || iters < 10000 {
+	if err != nil || iters < 100000 {
 		return false
 	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[2])
@@ -67,46 +68,14 @@ func VerifyPassword(password, encoded string) bool {
 	return subtle.ConstantTimeCompare(actual, expected) == 1
 }
 
-// RateLimiter prevents rapid password guessing against the local API.
-type RateLimiter struct {
-	mu           sync.Mutex
-	failures     int
-	lockedUntil  time.Time
-	maxFailures  int
-	lockDuration time.Duration
-}
-
-// NewRateLimiter creates a rate limiter allowing maxFailures before cooling down.
-func NewRateLimiter(maxFailures int, lockDuration time.Duration) *RateLimiter {
-	return &RateLimiter{
-		maxFailures:  maxFailures,
-		lockDuration: lockDuration,
+// LockoutDurationSeconds returns progressive backoff durations: 60s -> 5m -> 15m.
+func LockoutDurationSeconds(level int) int64 {
+	switch {
+	case level <= 1:
+		return 60
+	case level == 2:
+		return 300
+	default:
+		return 900
 	}
-}
-
-// ErrLockedOut is returned when too many invalid password attempts occur.
-var ErrLockedOut = errors.New("too many failed password attempts")
-
-// CheckAndVerify verifies password while enforcing brute-force lockout.
-func (r *RateLimiter) CheckAndVerify(password, encoded string, now time.Time) (bool, time.Duration, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if now.Before(r.lockedUntil) {
-		return false, r.lockedUntil.Sub(now), ErrLockedOut
-	}
-
-	if VerifyPassword(password, encoded) {
-		r.failures = 0
-		r.lockedUntil = time.Time{}
-		return true, 0, nil
-	}
-
-	r.failures++
-	if r.failures >= r.maxFailures {
-		r.lockedUntil = now.Add(r.lockDuration)
-		r.failures = 0
-		return false, r.lockDuration, ErrLockedOut
-	}
-	return false, 0, nil
 }

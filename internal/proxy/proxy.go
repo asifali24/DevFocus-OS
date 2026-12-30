@@ -45,6 +45,7 @@ func New(store *state.Store, ca *cert.CA, controlHandler http.Handler) *Server {
 			MaxIdleConns:          100,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 			ExpectContinueTimeout: 1 * time.Second,
 			DisableCompression:    true, // We explicitly manage gzip on intercepted responses
 		},
@@ -65,68 +66,15 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if !strings.Contains(target, ":") {
 		target += ":443"
 	}
-
-	if !IsYouTubeHost(target) {
-		s.tunnelOpaque(w, target)
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || port != "443" || !IsYouTubeHost(host) {
+		// Strict YouTube-only proxy: reject non-YouTube hosts & non-443 ports to prevent SSRF / open proxy abuse.
+		// Non-YouTube traffic goes DIRECT via /proxy.pac and never touches this port.
+		http.Error(w, "forbidden: DevFocus OS proxy only permits YouTube HTTPS (port 443)", http.StatusForbidden)
 		return
 	}
 
-	s.mitmYouTube(w, target)
-}
-
-// tunnelOpaque pipes non-YouTube HTTPS traffic verbatim without decrypting anything.
-func (s *Server) tunnelOpaque(w http.ResponseWriter, target string) {
-	upstream, err := net.DialTimeout("tcp", target, 15*time.Second)
-	if err != nil {
-		http.Error(w, "upstream dial failed", http.StatusBadGateway)
-		return
-	}
-
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		upstream.Close()
-		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
-		return
-	}
-	clientConn, bufRW, err := hj.Hijack()
-	if err != nil {
-		upstream.Close()
-		return
-	}
-
-	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
-		clientConn.Close()
-		upstream.Close()
-		return
-	}
-
-	// Flush any already-buffered bytes from client before piping
-	if bufRW.Reader.Buffered() > 0 {
-		buffered := make([]byte, bufRW.Reader.Buffered())
-		if n, err := bufRW.Read(buffered); err == nil && n > 0 {
-			_, _ = upstream.Write(buffered[:n])
-		}
-	}
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(upstream, clientConn)
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(clientConn, upstream)
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	wg.Wait()
-	_ = clientConn.Close()
-	_ = upstream.Close()
+	s.mitmYouTube(w, net.JoinHostPort(strings.ToLower(host), "443"))
 }
 
 // mitmYouTube terminates TLS locally ONLY for YouTube domains, then serves proxied HTTP/1.1 over it.
@@ -157,9 +105,12 @@ func (s *Server) mitmYouTube(w http.ResponseWriter, target string) {
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			name := hello.ServerName
+			name := strings.ToLower(strings.TrimSpace(hello.ServerName))
 			if name == "" {
 				name = host
+			}
+			if !IsYouTubeHost(name) {
+				return nil, fmt.Errorf("rejected non-YouTube SNI: %q", name)
 			}
 			return s.ca.GetCertificate(name)
 		},
@@ -174,12 +125,17 @@ func (s *Server) mitmYouTube(w http.ResponseWriter, target string) {
 	ln := newOneShotListener(tlsConn)
 	mitmSrv := &http.Server{
 		Handler: http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-			req.URL.Scheme = "https"
-			if req.Host != "" {
-				req.URL.Host = req.Host
-			} else {
-				req.URL.Host = target
+			reqHost := strings.ToLower(strings.TrimSpace(req.Host))
+			if reqHost == "" {
+				reqHost = host
 			}
+			// Prevent Host header spoofing inside a YouTube CONNECT tunnel
+			if !IsYouTubeHost(reqHost) {
+				http.Error(rw, "forbidden: mismatched non-YouTube Host header", http.StatusForbidden)
+				return
+			}
+			req.URL.Scheme = "https"
+			req.URL.Host = reqHost
 			s.handleYouTubeRequest(rw, req)
 		}),
 		ReadHeaderTimeout: 15 * time.Second,
@@ -199,26 +155,11 @@ func (s *Server) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 		r.URL.Host = r.Host
 	}
 
-	if IsYouTubeHost(r.URL.Host) {
-		s.handleYouTubeRequest(w, r)
+	if !IsYouTubeHost(r.URL.Host) {
+		http.Error(w, "forbidden: DevFocus OS proxy only permits YouTube hosts", http.StatusForbidden)
 		return
 	}
-
-	// Non-YouTube plain HTTP passthrough
-	outReq := r.Clone(r.Context())
-	outReq.RequestURI = ""
-	stripHopHeaders(outReq.Header)
-
-	resp, err := s.transport.RoundTrip(outReq)
-	if err != nil {
-		http.Error(w, "upstream error", http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	s.handleYouTubeRequest(w, r)
 }
 
 func (s *Server) handleYouTubeRequest(w http.ResponseWriter, r *http.Request) {
@@ -266,6 +207,8 @@ func (s *Server) handleYouTubeRequest(w http.ResponseWriter, r *http.Request) {
 			}, state.ModeDevFocus)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(buildBlockedPageHTML("YouTube Shorts Blocked", "YouTube Shorts", "shorts_hidden", snap)))
 			return
@@ -329,20 +272,31 @@ func (s *Server) handleYouTubeRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 5. Handle `/watch` direct HTML loads: hard-block non-dev video before it ever plays
-	if isHTML && path == "/watch" && filteringActive {
+	// 5. Handle `/watch` direct HTML loads: hard-block non-dev video in DevFocus Mode,
+	// or track server-side non-dev playback hold in Free Mode.
+	if isHTML && path == "/watch" {
 		if info, ok := ExtractInitialPlayerVideoInfo(bodyBytes); ok {
 			dec := s.store.Matcher().Evaluate(info)
-			s.store.RecordVideoDecision(info.Title, info.Channel, dec, state.ModeDevFocus)
-			if !dec.Allow {
-				snap := s.store.Status()
-				blockedHTML := []byte(buildBlockedPageHTML(info.Title, info.Channel, dec.Reason, snap))
-				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-store")
-				w.Header().Set("Content-Length", strconv.Itoa(len(blockedHTML)))
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(blockedHTML)
-				return
+			if filteringActive {
+				s.store.RecordVideoDecision(info.Title, info.Channel, dec, state.ModeDevFocus)
+				if !dec.Allow {
+					snap := s.store.Status()
+					blockedHTML := []byte(buildBlockedPageHTML(info.Title, info.Channel, dec.Reason, snap))
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("X-Frame-Options", "DENY")
+					w.Header().Set("X-Content-Type-Options", "nosniff")
+					w.Header().Set("Content-Length", strconv.Itoa(len(blockedHTML)))
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write(blockedHTML)
+					return
+				}
+			} else {
+				if dec.Allow {
+					s.store.ClearServerNonDevPlayback()
+				} else {
+					s.store.TouchServerNonDevPlayback()
+				}
 			}
 		}
 	}

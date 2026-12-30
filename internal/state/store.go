@@ -17,7 +17,9 @@ import (
 const (
 	DefaultDailyFreeLimitSeconds = 7200 // 2 hours per day
 	DefaultAutoPauseIdleSeconds  = 300  // 5 minutes of total inactivity returns to DevFocus
-	nonDevActiveWindowSeconds    = 12   // Timer only ticks while non-CS YouTube is active within last 12s
+	nonDevActiveWindowSeconds    = 12   // Timer ticks while non-CS YouTube is active within last 12s
+	serverNonDevHoldSeconds      = 45   // Server-side anti-spoof window when proxy sees non-CS video playback
+	maxAuthFailuresBeforeLockout = 5
 	DefaultProxyAddr             = "127.0.0.1:8787"
 	DefaultControlAddr           = "127.0.0.1:8788"
 
@@ -46,8 +48,12 @@ type BudgetState struct {
 	LastTickUnix           int64  `json:"lastTickUnix"`
 	LastActivityUnix       int64  `json:"lastActivityUnix"`
 	LastNonDevActivityUnix int64  `json:"lastNonDevActivityUnix"`
+	ServerNonDevUntilUnix  int64  `json:"serverNonDevUntilUnix"`
 	LastSeenUnix           int64  `json:"lastSeenUnix"`
-	AdsBlockedToday     int64  `json:"adsBlockedToday"`
+	FailedAuthAttempts     int    `json:"failedAuthAttempts"`
+	AuthLockoutLevel       int    `json:"authLockoutLevel"`
+	AuthLockedUntilUnix    int64  `json:"authLockedUntilUnix"`
+	AdsBlockedToday        int64  `json:"adsBlockedToday"`
 	VideosBlockedToday  int64  `json:"videosBlockedToday"`
 	VideosAllowedToday  int64  `json:"videosAllowedToday"`
 }
@@ -99,14 +105,13 @@ func DefaultConfig(passwordHash string) Config {
 
 // Store manages thread-safe access to Config, BudgetState, compiled Matcher, and Auth.
 type Store struct {
-	mu          sync.Mutex
-	dataDir     string
-	cfg         Config
-	st          BudgetState
-	compiled    *matcher.Compiled
-	rateLimiter *auth.RateLimiter
-	activity    []ActivityEntry
-	nowFunc     func() time.Time
+	mu       sync.Mutex
+	dataDir  string
+	cfg      Config
+	st       BudgetState
+	compiled *matcher.Compiled
+	activity []ActivityEntry
+	nowFunc  func() time.Time
 }
 
 // Open loads or initializes the Store in dataDir.
@@ -115,9 +120,8 @@ func Open(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 	s := &Store{
-		dataDir:     dataDir,
-		rateLimiter: auth.NewRateLimiter(5, 60*time.Second),
-		nowFunc:     time.Now,
+		dataDir: dataDir,
+		nowFunc: time.Now,
 	}
 
 	cfgPath := filepath.Join(dataDir, "config.json")
@@ -218,10 +222,15 @@ func (s *Store) advanceLocked(now time.Time) bool {
 			s.st.LastActivityUnix = nowUnix
 		}
 
-		// Only charge seconds when actively watching/browsing NON-CS YouTube content.
-		// Watching CS videos, pausing the player, or closing YouTube pauses the clock immediately!
-		if s.st.LastNonDevActivityUnix > 0 && nowUnix > s.st.LastTickUnix {
-			activeUntil := s.st.LastNonDevActivityUnix + nonDevActiveWindowSeconds
+		// Only charge seconds when actively watching NON-CS YouTube content (either via heartbeat or server-side proxy hold).
+		activeUntil := int64(0)
+		if s.st.LastNonDevActivityUnix > 0 {
+			activeUntil = s.st.LastNonDevActivityUnix + nonDevActiveWindowSeconds
+		}
+		if s.st.ServerNonDevUntilUnix > activeUntil {
+			activeUntil = s.st.ServerNonDevUntilUnix
+		}
+		if activeUntil > 0 && nowUnix > s.st.LastTickUnix {
 			chargeEnd := nowUnix
 			if activeUntil < chargeEnd {
 				chargeEnd = activeUntil
@@ -241,6 +250,7 @@ func (s *Store) advanceLocked(now time.Time) bool {
 			s.st.SessionStartedUnix = 0
 			s.st.LastTickUnix = 0
 			s.st.LastNonDevActivityUnix = 0
+			s.st.ServerNonDevUntilUnix = 0
 			changed = true
 		}
 
@@ -251,6 +261,7 @@ func (s *Store) advanceLocked(now time.Time) bool {
 			s.st.SessionStartedUnix = 0
 			s.st.LastTickUnix = 0
 			s.st.LastNonDevActivityUnix = 0
+			s.st.ServerNonDevUntilUnix = 0
 			changed = true
 		}
 	}
@@ -306,7 +317,35 @@ func (s *Store) TouchNonDevActivity() {
 	}
 }
 
-// PauseNonDevActivity pauses the 2h countdown immediately (e.g. while watching a CS video or paused).
+// TouchServerNonDevPlayback is called by the proxy itself when a non-CS video plays in Free Mode.
+// Sets a server-side hold window so client-side heartbeat spoofing cannot pause the clock on non-CS videos.
+func (s *Store) TouchServerNonDevPlayback() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowFunc()
+	s.advanceLocked(now)
+	if s.st.Mode == ModeFreeSession {
+		s.st.LastActivityUnix = now.Unix()
+		s.st.LastNonDevActivityUnix = now.Unix()
+		s.st.ServerNonDevUntilUnix = now.Unix() + serverNonDevHoldSeconds
+	}
+}
+
+// ClearServerNonDevPlayback is called by the proxy when a verified CS/dev video loads in Free Mode.
+func (s *Store) ClearServerNonDevPlayback() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.nowFunc()
+	s.advanceLocked(now)
+	if s.st.Mode == ModeFreeSession {
+		s.st.LastActivityUnix = now.Unix()
+		s.st.LastNonDevActivityUnix = 0
+		s.st.ServerNonDevUntilUnix = 0
+		s.st.LastTickUnix = now.Unix()
+	}
+}
+
+// PauseNonDevActivity pauses client-heartbeat ticking (respects active server-side non-CS hold).
 func (s *Store) PauseNonDevActivity() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -319,10 +358,17 @@ func (s *Store) PauseNonDevActivity() {
 }
 
 func (s *Store) isTimerTickingLocked(now time.Time) bool {
-	if s.st.Mode != ModeFreeSession || s.st.LastNonDevActivityUnix == 0 {
+	if s.st.Mode != ModeFreeSession {
 		return false
 	}
-	return now.Unix()-s.st.LastNonDevActivityUnix <= nonDevActiveWindowSeconds
+	nowUnix := now.Unix()
+	if s.st.ServerNonDevUntilUnix > nowUnix {
+		return true
+	}
+	if s.st.LastNonDevActivityUnix > 0 && nowUnix-s.st.LastNonDevActivityUnix <= nonDevActiveWindowSeconds {
+		return true
+	}
+	return false
 }
 
 // IsFilteringActive returns true when DevFocus strict filtering must be enforced.
@@ -419,6 +465,7 @@ func (s *Store) StopFreeSession() (StatusSnapshot, error) {
 		s.st.SessionStartedUnix = 0
 		s.st.LastTickUnix = 0
 		s.st.LastNonDevActivityUnix = 0
+		s.st.ServerNonDevUntilUnix = 0
 		if err := s.persistStateLocked(); err != nil {
 			return StatusSnapshot{}, err
 		}
@@ -528,14 +575,33 @@ func (s *Store) verifyPasswordLocked(password string, now time.Time) error {
 	if s.cfg.PasswordHash == "" {
 		return errors.New("master password not configured")
 	}
-	ok, wait, err := s.rateLimiter.CheckAndVerify(password, s.cfg.PasswordHash, now)
-	if errors.Is(err, auth.ErrLockedOut) {
-		return fmt.Errorf("too many wrong password attempts; try again in %ds", int(wait.Seconds())+1)
+	nowUnix := now.Unix()
+	if s.st.AuthLockedUntilUnix > nowUnix {
+		waitSec := s.st.AuthLockedUntilUnix - nowUnix
+		return fmt.Errorf("too many wrong password attempts; try again in %ds", waitSec)
 	}
-	if !ok {
-		return errors.New("incorrect master password")
+
+	if auth.VerifyPassword(password, s.cfg.PasswordHash) {
+		if s.st.FailedAuthAttempts != 0 || s.st.AuthLockoutLevel != 0 || s.st.AuthLockedUntilUnix != 0 {
+			s.st.FailedAuthAttempts = 0
+			s.st.AuthLockoutLevel = 0
+			s.st.AuthLockedUntilUnix = 0
+			_ = s.persistStateLocked()
+		}
+		return nil
 	}
-	return nil
+
+	s.st.FailedAuthAttempts++
+	if s.st.FailedAuthAttempts >= maxAuthFailuresBeforeLockout {
+		s.st.FailedAuthAttempts = 0
+		s.st.AuthLockoutLevel++
+		lockSec := auth.LockoutDurationSeconds(s.st.AuthLockoutLevel)
+		s.st.AuthLockedUntilUnix = nowUnix + lockSec
+		_ = s.persistStateLocked()
+		return fmt.Errorf("too many wrong password attempts; try again in %ds", lockSec)
+	}
+	_ = s.persistStateLocked()
+	return errors.New("incorrect master password")
 }
 
 // RecordVideoDecision logs an allowed or blocked video for the live dashboard.
@@ -613,9 +679,32 @@ func writeJSONAtomic(path string, v any, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmpName := f.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	return os.Rename(tmpName, path)
 }

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${VERSION:-1.4.2}"
+VERSION="${VERSION:-1.5.0}"
 PKG_ID="com.asif.devfocus-os.pkg"
 
 BUILD_DIR="$ROOT_DIR/build/pkg"

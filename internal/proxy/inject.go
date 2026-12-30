@@ -715,7 +715,7 @@ const injectedJSTemplate = `
       err.textContent = '';
       fetch(API_BASE + '/unlock', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
         body: JSON.stringify({ password: pwd.value, minutes: Number(mins.value), startNow: true })
       }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
         .then(function (res) {
@@ -750,11 +750,11 @@ const injectedJSTemplate = `
       var btn = document.createElement('button'); btn.type = 'button'; btn.className = 'dfos-btn dfos-action';
       btn.addEventListener('click', function () {
         if (!statusState.filteringActive) {
-          fetch(API_BASE + '/free/stop', { method: 'POST' })
+          fetch(API_BASE + '/free/stop', { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
             .then(function (r) { return r.json(); })
             .then(function (s) { statusState = s; runScan(true); });
         } else if (statusState.remainingSeconds > 0) {
-          fetch(API_BASE + '/free/start', { method: 'POST' })
+          fetch(API_BASE + '/free/start', { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
             .then(function (r) { return r.json(); })
             .then(function (s) { if (!s.error) { statusState = s; runScan(true); } });
         } else {
@@ -791,8 +791,14 @@ const injectedJSTemplate = `
 
   function syncStatus() {
     var ps = detectCurrentPageState();
-    var qs = '?active=' + (ps.active ? '1' : '0') + '&nondev=' + (ps.nonDev ? '1' : '0');
-    fetch(API_BASE + '/status' + qs)
+    var reqPromise = !statusState.filteringActive
+      ? fetch(API_BASE + '/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
+          body: JSON.stringify({ active: ps.active, nonDev: ps.nonDev })
+        })
+      : fetch(API_BASE + '/status');
+    reqPromise
       .then(function (r) { return r.json(); })
       .then(function (s) {
         if (!s || typeof s.filteringActive === 'undefined') return;
@@ -1038,7 +1044,7 @@ func buildBlockedPageHTML(title, channel, reason string, snap state.StatusSnapsh
   var startBtn = document.getElementById('start-free-btn');
   if (startBtn) {
     startBtn.addEventListener('click', function () {
-      fetch('/__devfocus_api__/free/start', { method: 'POST' })
+      fetch('/__devfocus_api__/free/start', { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
         .then(function (r) { return r.json(); })
         .then(function (d) {
           if (d && !d.error) window.location.reload();
@@ -1052,7 +1058,7 @@ func buildBlockedPageHTML(title, channel, reason string, snap state.StatusSnapsh
       err.textContent = '';
       fetch('/__devfocus_api__/unlock', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
         body: JSON.stringify({
           password: document.getElementById('pwd').value,
           minutes: Number(document.getElementById('mins').value),

@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
-	"strings"
 
+	"devfocus-os/internal/cert"
 	"devfocus-os/internal/matcher"
 	"devfocus-os/internal/state"
 )
@@ -16,18 +16,8 @@ var (
 )
 
 // IsYouTubeHost returns true ONLY for YouTube web hosts we should intercept.
-// All other hosts (banking, email, GitHub, CDNs, etc.) pass through untouched.
 func IsYouTubeHost(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if idx := strings.IndexByte(h, ':'); idx != -1 {
-		h = h[:idx]
-	}
-	switch h {
-	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be", "www.youtube-nocookie.com":
-		return true
-	default:
-		return false
-	}
+	return cert.IsAllowedYouTubeHost(host)
 }
 
 // ExtractScriptNonce finds YouTube's per-request CSP nonce inside HTML or CSP header.
@@ -222,12 +212,12 @@ func FilterPlayerAPIResponse(body []byte, store *state.Store) ([]byte, bool) {
 	} else if !filteringActive && (info.Title != "" || info.Channel != "") {
 		dec := store.Matcher().Evaluate(info)
 		if dec.Allow {
-			// Watching a CS/dev video during Free Mode: pause the 2h non-dev timer!
-			store.PauseNonDevActivity()
+			// Watching a verified CS/dev video during Free Mode: clear server hold and pause 2h timer!
+			store.ClearServerNonDevPlayback()
 			store.RecordVideoDecision(info.Title, info.Channel, dec, state.ModeFreeSession)
 		} else {
-			// Watching a non-CS video during Free Mode: start ticking the 2h timer!
-			store.TouchNonDevActivity()
+			// Watching a non-CS video during Free Mode: activate server-side hold so timer cannot be spoofed!
+			store.TouchServerNonDevPlayback()
 			store.RecordVideoDecision(info.Title, info.Channel, matcher.Decision{
 				Allow:  true,
 				Reason: "free_mode_non_dev",
