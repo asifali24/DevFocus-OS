@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"devfocus-os/internal/blocker"
 	"devfocus-os/internal/cert"
 	"devfocus-os/internal/matcher"
 	"devfocus-os/internal/state"
@@ -67,7 +68,16 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		target += ":443"
 	}
 	host, port, err := net.SplitHostPort(target)
-	if err != nil || port != "443" || !IsYouTubeHost(host) {
+	if err != nil {
+		http.Error(w, "forbidden: invalid host", http.StatusForbidden)
+		return
+	}
+	// Block Social Media, OTT, Distractions, custom domains, and built-in restricted domains immediately (zero MITM, zero upstream dial!)
+	if blocked, _ := blocker.IsBlockedHost(host, s.store.Config().Sites); blocked {
+		http.Error(w, "blocked by DevFocus OS", http.StatusForbidden)
+		return
+	}
+	if port != "443" || !IsYouTubeHost(host) {
 		// Strict YouTube-only proxy: reject non-YouTube hosts & non-443 ports to prevent SSRF / open proxy abuse.
 		// Non-YouTube traffic goes DIRECT via /proxy.pac and never touches this port.
 		http.Error(w, "forbidden: DevFocus OS proxy only permits YouTube HTTPS (port 443)", http.StatusForbidden)
@@ -155,6 +165,10 @@ func (s *Server) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 		r.URL.Host = r.Host
 	}
 
+	if blocked, _ := blocker.IsBlockedHost(r.URL.Host, s.store.Config().Sites); blocked {
+		http.Error(w, "blocked by DevFocus OS", http.StatusForbidden)
+		return
+	}
 	if !IsYouTubeHost(r.URL.Host) {
 		http.Error(w, "forbidden: DevFocus OS proxy only permits YouTube hosts", http.StatusForbidden)
 		return

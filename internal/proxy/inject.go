@@ -56,7 +56,7 @@ html.dfos-active.dfos-hide-comments ytd-comments#comments {
   display: none !important;
 }
 
-/* Floating minimal status pill */
+/* Floating minimal status pill (draggable & hideable) */
 #dfos-status-pill {
   position: fixed;
   right: 18px;
@@ -65,12 +65,12 @@ html.dfos-active.dfos-hide-comments ytd-comments#comments {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 12px;
+  padding: 7px 10px 7px 12px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.92);
+  background: rgba(15, 23, 42, 0.94);
   color: #f8fafc;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -78,10 +78,24 @@ html.dfos-active.dfos-hide-comments ytd-comments#comments {
   line-height: 1;
   letter-spacing: 0.01em;
   user-select: none;
+  cursor: grab;
+  touch-action: none;
+}
+
+#dfos-status-pill.dfos-dragging {
+  cursor: grabbing;
+  border-color: rgba(56, 189, 248, 0.85);
 }
 
 #dfos-status-pill:hover {
   border-color: rgba(56, 189, 248, 0.55);
+}
+
+#dfos-status-pill .dfos-grip {
+  color: #64748b;
+  font-size: 12px;
+  letter-spacing: -1px;
+  cursor: grab;
 }
 
 #dfos-status-pill .dfos-dot {
@@ -96,6 +110,11 @@ html.dfos-active.dfos-hide-comments ytd-comments#comments {
 #dfos-status-pill.dfos-paused .dfos-dot {
   background: #f59e0b;
   box-shadow: 0 0 8px rgba(245, 158, 11, 0.75);
+}
+
+#dfos-status-pill.dfos-cooldown .dfos-dot {
+  background: #ef4444;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.75);
 }
 
 #dfos-status-pill .dfos-text {
@@ -116,9 +135,146 @@ html.dfos-active.dfos-hide-comments ytd-comments#comments {
   cursor: pointer;
 }
 
-#dfos-status-pill .dfos-btn:hover {
+#dfos-status-pill .dfos-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+#dfos-status-pill .dfos-btn:hover:not(:disabled) {
   background: rgba(56, 189, 248, 0.22);
   border-color: rgba(56, 189, 248, 0.6);
+}
+
+#dfos-status-pill .dfos-hide-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+#dfos-status-pill .dfos-hide-btn:hover {
+  color: #f8fafc;
+  background: rgba(148, 163, 184, 0.2);
+}
+
+/* Tiny unobtrusive restore tab when pill is hidden */
+#dfos-pill-restore {
+  position: fixed;
+  right: 12px;
+  bottom: 12px;
+  z-index: 2147483000;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.8);
+  color: #38bdf8;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 0.2s ease, transform 0.15s ease;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+#dfos-pill-restore:hover {
+  opacity: 1;
+  transform: scale(1.06);
+}
+
+/* Fullscreen stop overlay when interval or daily limit ends mid-playback */
+#dfos-stop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483400;
+  background: rgba(2, 6, 23, 0.94);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+#dfos-stop-card {
+  width: 460px;
+  max-width: 94vw;
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  border-radius: 20px;
+  padding: 26px;
+  box-shadow: 0 25px 60px rgba(0, 0, 0, 0.65);
+  text-align: center;
+}
+
+#dfos-stop-card .df-badge {
+  display: inline-block;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  margin-bottom: 12px;
+}
+
+#dfos-stop-card h2 {
+  margin: 0 0 8px;
+  font-size: 20px;
+  font-weight: 800;
+}
+
+#dfos-stop-card p {
+  margin: 0 0 16px;
+  font-size: 13px;
+  color: #94a3b8;
+  line-height: 1.5;
+}
+
+#dfos-stop-card .df-timer-box {
+  padding: 12px;
+  border-radius: 12px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-size: 14px;
+  font-weight: 700;
+  color: #38bdf8;
+  margin-bottom: 18px;
+}
+
+#dfos-stop-card .df-actions {
+  display: flex;
+  gap: 10px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+
+#dfos-stop-card button {
+  padding: 10px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#dfos-stop-card button.df-primary {
+  background: #0284c7;
+  border-color: #38bdf8;
 }
 
 #dfos-modal-backdrop {
@@ -168,6 +324,24 @@ const injectedJSTemplate = `
 
   var API_BASE = '/__devfocus_api__';
   var BOOT = __DEVFOCUS_BOOTSTRAP_JSON__;
+  var PILL_POS_KEY = 'dfos_pill_pos_v1';
+  var PILL_HIDDEN_KEY = 'dfos_pill_hidden_v1';
+  var TAB_ID = (function () {
+    try {
+      var existing = sessionStorage.getItem('dfos_tab_id_v1');
+      if (existing) return existing;
+      var buf = new Uint8Array(8);
+      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(buf);
+      else for (var i = 0; i < buf.length; i++) buf[i] = Math.floor(Math.random() * 256);
+      var id = 't_' + Array.prototype.map.call(buf, function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+      sessionStorage.setItem('dfos_tab_id_v1', id);
+      return id;
+    } catch (_) {
+      return 't_' + String(Math.floor(Math.random() * 1e9));
+    }
+  })();
+  var pillDragInstalled = false;
+  var stoppedVideoByOverlay = false;
 
   var VIDEO_CARD_SELECTORS = [
     'ytd-rich-item-renderer',
@@ -661,21 +835,236 @@ const injectedJSTemplate = `
   }
 
   function detectCurrentPageState() {
-    if (document.hidden) return { active: false, nonDev: false };
     var p = window.location.pathname || '/';
-    if (p.indexOf('/shorts') === 0) return { active: true, nonDev: true };
+    var video = document.querySelector('video.html5-main-video') || document.querySelector('video');
+    var playing = Boolean(video && !video.paused && !video.ended && video.readyState >= 2);
+
+    if (p.indexOf('/shorts') === 0) {
+      if (playing || !document.hidden) return { active: true, nonDev: true, isWatch: false, isShort: true };
+      return { active: false, nonDev: false, isWatch: false, isShort: true };
+    }
     if (p === '/watch') {
-      var video = document.querySelector('video.html5-main-video') || document.querySelector('video');
-      var playing = Boolean(video && !video.paused && !video.ended && video.readyState >= 2);
-      if (!playing) return { active: false, nonDev: false };
+      // Multi-screen & multi-tab tracking: count ANY playing non-CS video even if tab is on a secondary monitor or backgrounded!
+      if (!playing) {
+        return { active: !document.hidden, nonDev: false, isWatch: true, isShort: false };
+      }
       var titleEl = document.querySelector('ytd-watch-metadata h1 yt-formatted-string, h1.ytd-watch-metadata, #title h1');
       var chEl = document.querySelector('ytd-watch-metadata ytd-channel-name a, #owner ytd-channel-name a');
       var title = readElementText(titleEl) || document.title.replace(/\s*-\s*YouTube$/i, '');
       var channel = readElementText(chEl);
       var dec = evaluateVideo({ title: title, channel: channel, description: '', isShort: false }, true);
-      return { active: true, nonDev: !dec.allow };
+      return { active: true, nonDev: !dec.allow, isWatch: true, isShort: false, title: title };
     }
-    return { active: true, nonDev: false };
+    if (document.hidden) return { active: false, nonDev: false, isWatch: false, isShort: false };
+    return { active: true, nonDev: false, isWatch: false, isShort: false };
+  }
+
+  function removeStopOverlay() {
+    var existing = document.getElementById('dfos-stop-overlay');
+    if (existing) existing.remove();
+    if (stoppedVideoByOverlay) {
+      stoppedVideoByOverlay = false;
+      var videos = document.querySelectorAll('video');
+      for (var i = 0; i < videos.length; i++) {
+        try { videos[i].muted = false; } catch (_) {}
+      }
+    }
+  }
+
+  function showStopOverlay(titleText) {
+    if (!document.body) return;
+    var overlay = document.getElementById('dfos-stop-overlay');
+    var cd = statusState.cooldownRemainingSeconds || 0;
+    var rem = statusState.remainingSeconds || 0;
+    var locked = Boolean(statusState.commitmentLocked);
+
+    var heading = cd > 0 ? 'Free Mode Interval Ended' : 'Daily Non-Dev Allowance Ended';
+    var subtitle = 'DevFocus OS paused this non-CS video immediately to keep you focused. Programming & CS videos remain unrestricted.';
+    if (titleText) subtitle = '"' + titleText + '" was stopped. Programming & CS videos remain unrestricted.';
+
+    var timerText = '';
+    if (cd > 0) {
+      timerText = 'Next Free Mode interval unlocks in ' + formatDuration(cd) + ' (4h cooldown)';
+    } else if (rem <= 0) {
+      timerText = locked
+        ? ('Commitment Lock active until ' + (statusState.commitmentLockedUntil || 'expiry') + ' — resets at midnight')
+        : 'Daily 2-hour non-dev allowance exhausted — resets at midnight';
+    } else {
+      timerText = 'DevFocus strict mode active · Daily remaining: ' + formatDuration(rem);
+    }
+
+    if (!overlay) {
+      overlay = document.createElement('div');
+      overlay.id = 'dfos-stop-overlay';
+      var card = document.createElement('div');
+      card.id = 'dfos-stop-card';
+
+      var badge = document.createElement('div');
+      badge.className = 'df-badge';
+      badge.textContent = '● DevFocus OS · Playback Stopped';
+
+      var h2 = document.createElement('h2');
+      h2.className = 'df-stop-h2';
+
+      var p = document.createElement('p');
+      p.className = 'df-stop-p';
+
+      var tbox = document.createElement('div');
+      tbox.className = 'df-timer-box';
+
+      var actions = document.createElement('div');
+      actions.className = 'df-actions';
+
+      var homeBtn = document.createElement('button');
+      homeBtn.type = 'button';
+      homeBtn.className = 'df-primary';
+      homeBtn.textContent = 'Back to Dev YouTube';
+      homeBtn.addEventListener('click', function () { window.location.href = 'https://www.youtube.com/'; });
+      actions.appendChild(homeBtn);
+
+      if (!locked && rem <= 0 && cd <= 0) {
+        var unlockBtn = document.createElement('button');
+        unlockBtn.type = 'button';
+        unlockBtn.textContent = 'Unlock Extra Time';
+        unlockBtn.addEventListener('click', function () { openUnlockModal(); });
+        actions.appendChild(unlockBtn);
+      }
+
+      card.appendChild(badge);
+      card.appendChild(h2);
+      card.appendChild(p);
+      card.appendChild(tbox);
+      card.appendChild(actions);
+      overlay.appendChild(card);
+      document.body.appendChild(overlay);
+    }
+
+    var h2El = overlay.querySelector('.df-stop-h2');
+    var pEl = overlay.querySelector('.df-stop-p');
+    var tEl = overlay.querySelector('.df-timer-box');
+    if (h2El && h2El.textContent !== heading) h2El.textContent = heading;
+    if (pEl && pEl.textContent !== subtitle) pEl.textContent = subtitle;
+    if (tEl && tEl.textContent !== timerText) tEl.textContent = timerText;
+  }
+
+  // Immediately stop any playing non-CS video the moment interval/daily limit ends (CS videos stay uninterrupted)
+  function enforceActiveVideoStop() {
+    if (!statusState || !statusState.filteringActive) {
+      removeStopOverlay();
+      return;
+    }
+    var p = window.location.pathname || '/';
+    var f = statusState.filter || {};
+    var shouldBlockPage = false;
+    var vidTitle = '';
+
+    if (p.indexOf('/shorts') === 0 && f.hideShorts) {
+      shouldBlockPage = true;
+      vidTitle = 'YouTube Shorts';
+    } else if (p === '/watch') {
+      var titleEl = document.querySelector('ytd-watch-metadata h1 yt-formatted-string, h1.ytd-watch-metadata, #title h1');
+      var chEl = document.querySelector('ytd-watch-metadata ytd-channel-name a, #owner ytd-channel-name a');
+      var title = readElementText(titleEl) || document.title.replace(/\s*-\s*YouTube$/i, '');
+      var channel = readElementText(chEl);
+      if (title || channel) {
+        var dec = evaluateVideo({ title: title, channel: channel, description: '', isShort: false }, true);
+        if (!dec.allow && dec.reason !== 'pending_metadata') {
+          shouldBlockPage = true;
+          vidTitle = title;
+        }
+      }
+    }
+
+    if (!shouldBlockPage) {
+      removeStopOverlay();
+      return;
+    }
+
+    var videos = document.querySelectorAll('video');
+    for (var i = 0; i < videos.length; i++) {
+      var v = videos[i];
+      try {
+        if (!v.paused) v.pause();
+        v.muted = true;
+      } catch (_) {}
+    }
+    stoppedVideoByOverlay = true;
+    showStopOverlay(vidTitle);
+  }
+
+  function isPillHidden() {
+    try { return localStorage.getItem(PILL_HIDDEN_KEY) === '1'; } catch (_) { return false; }
+  }
+
+  function setPillHidden(hidden) {
+    try { localStorage.setItem(PILL_HIDDEN_KEY, hidden ? '1' : '0'); } catch (_) {}
+  }
+
+  function applySavedPillPosition(pill) {
+    if (!pill) return;
+    try {
+      var raw = localStorage.getItem(PILL_POS_KEY);
+      if (!raw) return;
+      var pos = JSON.parse(raw);
+      if (typeof pos.left === 'number' && typeof pos.top === 'number') {
+        var rect = pill.getBoundingClientRect();
+        var w = rect.width || 280;
+        var h = rect.height || 36;
+        var maxL = Math.max(8, window.innerWidth - w - 8);
+        var maxT = Math.max(8, window.innerHeight - h - 8);
+        pill.style.left = Math.max(8, Math.min(pos.left, maxL)) + 'px';
+        pill.style.top = Math.max(8, Math.min(pos.top, maxT)) + 'px';
+        pill.style.right = 'auto';
+        pill.style.bottom = 'auto';
+      }
+    } catch (_) {}
+  }
+
+  function installPillDrag(pill) {
+    if (pillDragInstalled || !pill) return;
+    pillDragInstalled = true;
+    var dragging = false;
+    var offsetX = 0;
+    var offsetY = 0;
+
+    pill.addEventListener('pointerdown', function (e) {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      var rect = pill.getBoundingClientRect();
+      dragging = true;
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+      pill.style.left = rect.left + 'px';
+      pill.style.top = rect.top + 'px';
+      pill.style.right = 'auto';
+      pill.style.bottom = 'auto';
+      pill.classList.add('dfos-dragging');
+      try { pill.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+
+    pill.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      var rect = pill.getBoundingClientRect();
+      var maxL = Math.max(8, window.innerWidth - rect.width - 8);
+      var maxT = Math.max(8, window.innerHeight - rect.height - 8);
+      var nextL = Math.max(8, Math.min(e.clientX - offsetX, maxL));
+      var nextT = Math.max(8, Math.min(e.clientY - offsetY, maxT));
+      pill.style.left = nextL + 'px';
+      pill.style.top = nextT + 'px';
+    });
+
+    function endDrag(e) {
+      if (!dragging) return;
+      dragging = false;
+      pill.classList.remove('dfos-dragging');
+      try { pill.releasePointerCapture(e.pointerId); } catch (_) {}
+      var rect = pill.getBoundingClientRect();
+      try { localStorage.setItem(PILL_POS_KEY, JSON.stringify({ left: Math.round(rect.left), top: Math.round(rect.top) })); } catch (_) {}
+    }
+
+    pill.addEventListener('pointerup', endDrag);
+    pill.addEventListener('pointercancel', endDrag);
+    window.addEventListener('resize', function () { applySavedPillPosition(pill); });
   }
 
   function openUnlockModal() {
@@ -737,14 +1126,42 @@ const injectedJSTemplate = `
   function renderStatusPill() {
     if (!document.body) return;
     var pill = document.getElementById('dfos-status-pill');
+    var restore = document.getElementById('dfos-pill-restore');
+
     if (statusState.filter && statusState.filter.showStatusPill === false) {
       if (pill) pill.remove();
+      if (restore) restore.remove();
+      pillDragInstalled = false;
       return;
     }
+
+    if (isPillHidden()) {
+      if (pill) { pill.remove(); pillDragInstalled = false; }
+      if (!restore) {
+        restore = document.createElement('button');
+        restore.id = 'dfos-pill-restore';
+        restore.type = 'button';
+        restore.title = 'Show DevFocus OS floating pill';
+        restore.textContent = '🛡';
+        restore.addEventListener('click', function () {
+          setPillHidden(false);
+          restore.remove();
+          renderStatusPill();
+        });
+        document.body.appendChild(restore);
+      }
+      return;
+    }
+
+    if (restore) restore.remove();
+
     if (!pill) {
       pill = document.createElement('div');
       pill.id = 'dfos-status-pill';
       pill.setAttribute('role', 'status');
+      pill.title = 'Drag to reposition';
+
+      var grip = document.createElement('span'); grip.className = 'dfos-grip'; grip.textContent = '⋮⋮';
       var dot = document.createElement('span'); dot.className = 'dfos-dot';
       var text = document.createElement('span'); text.className = 'dfos-text';
       var btn = document.createElement('button'); btn.type = 'button'; btn.className = 'dfos-btn dfos-action';
@@ -752,12 +1169,14 @@ const injectedJSTemplate = `
         if (!statusState.filteringActive) {
           fetch(API_BASE + '/free/stop', { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
             .then(function (r) { return r.json(); })
-            .then(function (s) { statusState = s; runScan(true); });
+            .then(function (s) { statusState = s; enforceActiveVideoStop(); runScan(true); });
+        } else if ((statusState.cooldownRemainingSeconds || 0) > 0) {
+          return;
         } else if (statusState.remainingSeconds > 0) {
           fetch(API_BASE + '/free/start', { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
             .then(function (r) { return r.json(); })
-            .then(function (s) { if (!s.error) { statusState = s; runScan(true); } });
-        } else {
+            .then(function (s) { if (!s.error) { statusState = s; enforceActiveVideoStop(); runScan(true); } });
+        } else if (!statusState.commitmentLocked) {
           openUnlockModal();
         }
       });
@@ -766,27 +1185,62 @@ const injectedJSTemplate = `
       settingsBtn.className = 'dfos-btn';
       settingsBtn.textContent = 'Settings';
       settingsBtn.addEventListener('click', function () { window.open('/__devfocus__/', '_blank', 'noopener'); });
-      pill.appendChild(dot); pill.appendChild(text); pill.appendChild(btn); pill.appendChild(settingsBtn);
+
+      var hideBtn = document.createElement('button');
+      hideBtn.type = 'button';
+      hideBtn.className = 'dfos-hide-btn';
+      hideBtn.title = 'Hide floating pill';
+      hideBtn.textContent = '×';
+      hideBtn.addEventListener('click', function () {
+        setPillHidden(true);
+        renderStatusPill();
+      });
+
+      pill.appendChild(grip);
+      pill.appendChild(dot);
+      pill.appendChild(text);
+      pill.appendChild(btn);
+      pill.appendChild(settingsBtn);
+      pill.appendChild(hideBtn);
       document.body.appendChild(pill);
+      applySavedPillPosition(pill);
+      installPillDrag(pill);
     }
 
     var isFree = !statusState.filteringActive;
+    var cd = statusState.cooldownRemainingSeconds || 0;
+    var intRem = typeof statusState.intervalRemainingSeconds === 'number' ? statusState.intervalRemainingSeconds : statusState.remainingSeconds;
     pill.classList.toggle('dfos-paused', isFree);
+    pill.classList.toggle('dfos-cooldown', !isFree && cd > 0);
     var textEl = pill.querySelector('.dfos-text');
     var btnEl = pill.querySelector('.dfos-action');
 
     var nextText = '';
     var nextBtn = '';
+    var btnDisabled = false;
     if (isFree) {
-      nextText = 'DevFocus OS · Free' + (statusState.timerTicking ? '' : ' (Paused)') + ' · ' + formatDuration(statusState.remainingSeconds) + ' left';
+      var tabsNote = (statusState.activeNonDevTabs && statusState.activeNonDevTabs > 1) ? (' · ' + statusState.activeNonDevTabs + ' screens') : '';
+      nextText = 'Free' + (statusState.timerTicking ? '' : ' (Paused)') + ' · Int: ' + formatDuration(intRem) + ' · Day: ' + formatDuration(statusState.remainingSeconds) + tabsNote;
       nextBtn = 'Resume';
+    } else if (cd > 0) {
+      nextText = 'DevFocus · Cooldown: ' + formatDuration(cd) + ' · ' + lastStats.hidden + ' hidden';
+      nextBtn = 'Cooldown';
+      btnDisabled = true;
     } else {
       var adsPart = (statusState.filter && statusState.filter.blockAds) ? (' · ' + lastStats.adsBlocked + ' ads') : '';
-      nextText = 'DevFocus OS · ' + lastStats.hidden + ' hidden · ' + lastStats.shown + ' dev' + adsPart + ' · Free: ' + formatDuration(statusState.remainingSeconds);
-      nextBtn = statusState.remainingSeconds > 0 ? 'Free Mode' : 'Unlock 🔒';
+      nextText = 'DevFocus · ' + lastStats.hidden + ' hidden · ' + lastStats.shown + ' dev' + adsPart + ' · Free: ' + formatDuration(statusState.remainingSeconds);
+      if (statusState.remainingSeconds > 0) {
+        nextBtn = 'Free Mode';
+      } else if (statusState.commitmentLocked) {
+        nextBtn = 'Locked 🔒';
+        btnDisabled = true;
+      } else {
+        nextBtn = 'Unlock 🔒';
+      }
     }
     if (textEl.textContent !== nextText) textEl.textContent = nextText;
     if (btnEl.textContent !== nextBtn) btnEl.textContent = nextBtn;
+    btnEl.disabled = btnDisabled;
   }
 
   function syncStatus() {
@@ -795,7 +1249,7 @@ const injectedJSTemplate = `
       ? fetch(API_BASE + '/heartbeat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
-          body: JSON.stringify({ active: ps.active, nonDev: ps.nonDev })
+          body: JSON.stringify({ tabId: TAB_ID, active: ps.active, nonDev: ps.nonDev })
         })
       : fetch(API_BASE + '/status');
     reqPromise
@@ -810,6 +1264,7 @@ const injectedJSTemplate = `
           lastFilterJSON = nextFJ;
           compiled = compileMatcher(s.filter || {});
         }
+        enforceActiveVideoStop();
         if (modeChanged || filterChanged) {
           runScan(true);
         } else {
@@ -826,8 +1281,8 @@ const injectedJSTemplate = `
         var m = mutations[i];
         var t = m.target;
         if (!t) continue;
-        if (t.id && (t.id === 'dfos-status-pill' || t.id === 'dfos-modal-backdrop' || t.id === 'devfocus-status-pill' || t.id === 'movie_player')) continue;
-        if (t.closest && (t.closest('#dfos-status-pill') || t.closest('#dfos-modal-backdrop') || t.closest('#devfocus-status-pill') || t.closest('#movie_player') || t.closest('ytd-video-preview'))) continue;
+        if (t.id && (t.id === 'dfos-status-pill' || t.id === 'dfos-pill-restore' || t.id === 'dfos-stop-overlay' || t.id === 'dfos-modal-backdrop' || t.id === 'devfocus-status-pill' || t.id === 'movie_player')) continue;
+        if (t.closest && (t.closest('#dfos-status-pill') || t.closest('#dfos-pill-restore') || t.closest('#dfos-stop-overlay') || t.closest('#dfos-modal-backdrop') || t.closest('#devfocus-status-pill') || t.closest('#movie_player') || t.closest('ytd-video-preview'))) continue;
         if (m.type === 'childList' && m.addedNodes.length > 0) {
           scheduleScan(true);
           return;
@@ -853,27 +1308,30 @@ const injectedJSTemplate = `
 
     setInterval(syncStatus, 2500);
     setInterval(function () {
-      if (!document.hidden && statusState.filteringActive) {
-        runScan(false);
+      if (statusState.filteringActive) {
+        enforceActiveVideoStop();
+        if (!document.hidden) runScan(false);
       }
-    }, 1000);
+    }, 500);
     setInterval(function () {
       if (!document.hidden && statusState.filter && statusState.filter.blockAds) {
         handlePlayerAd(true);
       }
     }, 500);
 
-    window.addEventListener('yt-navigate-finish', function () { scheduleScan(true); });
-    window.addEventListener('yt-page-data-updated', function () { scheduleScan(true); });
-    window.addEventListener('popstate', function () { scheduleScan(true); });
+    window.addEventListener('yt-navigate-finish', function () { enforceActiveVideoStop(); scheduleScan(true); });
+    window.addEventListener('yt-page-data-updated', function () { enforceActiveVideoStop(); scheduleScan(true); });
+    window.addEventListener('popstate', function () { enforceActiveVideoStop(); scheduleScan(true); });
 
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', function () {
         startObserver();
+        enforceActiveVideoStop();
         runScan(true);
       });
     } else {
       startObserver();
+      enforceActiveVideoStop();
       runScan(true);
     }
   }
@@ -935,20 +1393,45 @@ func buildBlockedPageHTML(title, channel, reason string, snap state.StatusSnapsh
 	}
 
 	remainingStr := formatSecondsHuman(snap.RemainingSeconds)
+	intervalStr := formatSecondsHuman(snap.IntervalRemainingSeconds)
+	cooldownStr := formatSecondsHuman(snap.CooldownRemainingSeconds)
 	hasBudget := snap.RemainingSeconds > 0
+	inCooldown := snap.CooldownRemainingSeconds > 0
 
 	actionSection := ""
-	if hasBudget {
+	if inCooldown {
 		actionSection = fmt.Sprintf(`
-      <div class="budget-box">
-        <div class="budget-label">Daily Non-Dev Allowance Remaining</div>
-        <div class="budget-val">%s</div>
+      <div class="budget-box exhausted">
+        <div class="budget-label">Mandatory Interval Cooldown Active</div>
+        <div class="budget-val">Next interval in %s</div>
+        <div class="budget-label" style="margin-top:6px;">Daily pool left: %s · Free Mode must be taken in intervals with a minimum gap.</div>
       </div>
       <div class="actions">
-        <button id="start-free-btn" class="btn primary">Start Free Mode (uses 2h/day pool)</button>
+        <a href="https://www.youtube.com/" class="btn primary">Back to Dev YouTube</a>
+      </div>
+    `, cooldownStr, remainingStr)
+	} else if hasBudget {
+		actionSection = fmt.Sprintf(`
+      <div class="budget-box">
+        <div class="budget-label">Current Interval Allowance · Daily Pool Remaining</div>
+        <div class="budget-val">%s <span style="font-size:14px;color:#94a3b8;font-weight:500;">(of %s today)</span></div>
+      </div>
+      <div class="actions">
+        <button id="start-free-btn" class="btn primary">Start Free Mode Interval</button>
         <a href="https://www.youtube.com/" class="btn secondary">Back to Dev YouTube</a>
       </div>
-    `, remainingStr)
+    `, intervalStr, remainingStr)
+	} else if snap.CommitmentLocked {
+		actionSection = fmt.Sprintf(`
+      <div class="budget-box exhausted">
+        <div class="budget-label">Daily Non-Dev Allowance Exhausted · Commitment Lock Active</div>
+        <div class="budget-val">Locked until %s</div>
+        <div class="budget-label" style="margin-top:6px;">Extra time and timer resets are disabled even with your Master Password.</div>
+      </div>
+      <div class="actions">
+        <a href="https://www.youtube.com/" class="btn primary">Back to Dev YouTube</a>
+      </div>
+    `, html.EscapeString(snap.CommitmentLockedUntil))
 	} else {
 		actionSection = `
       <div class="budget-box exhausted">

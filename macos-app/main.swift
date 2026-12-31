@@ -6,11 +6,17 @@ struct StatusSnapshot: Decodable {
     let mode: String
     let filteringActive: Bool
     let timerTicking: Bool?
+    let activeNonDevTabs: Int?
     let dailyLimitSeconds: Int64
+    let intervalDurationSeconds: Int64?
+    let intervalRemainingSeconds: Int64?
+    let cooldownRemainingSeconds: Int64?
     let extraGrantedSeconds: Int64
     let totalBudgetSeconds: Int64
     let usedSeconds: Int64
     let remainingSeconds: Int64
+    let commitmentLocked: Bool?
+    let commitmentLockedUntil: String?
     let adsBlockedToday: Int64
     let videosBlockedToday: Int64
     let videosAllowedToday: Int64
@@ -131,7 +137,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        unlockItem.isEnabled = true
+        let locked = s.commitmentLocked ?? false
+        let cooldown = s.cooldownRemainingSeconds ?? 0
+        let intervalRem = s.intervalRemainingSeconds ?? s.remainingSeconds
+        let activeTabs = s.activeNonDevTabs ?? 0
+
+        unlockItem.isEnabled = !locked
+        unlockItem.title = locked
+            ? "Unlock Disabled (Commitment Lock Active)"
+            : "Unlock Extra Time (Master Password)..."
         passwordItem.isEnabled = true
 
         if !s.passwordConfigured {
@@ -145,10 +159,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             passwordItem.title = "Change Master Password..."
             if !s.filteringActive {
                 if s.timerTicking == true {
-                    setStatusIcon("timer", fallbackText: " Free " + formatCompact(s.remainingSeconds, showSeconds: true))
+                    setStatusIcon("timer", fallbackText: " Free " + formatCompact(intervalRem, showSeconds: true))
                 } else {
-                    setStatusIcon("pause.circle.fill", fallbackText: " Free (Paused) " + formatCompact(s.remainingSeconds, showSeconds: false))
+                    setStatusIcon("pause.circle.fill", fallbackText: " Free (Paused) " + formatCompact(intervalRem, showSeconds: false))
                 }
+            } else if cooldown > 0 {
+                setStatusIcon("clock.badge.exclamationmark", fallbackText: " Gap " + formatCompact(cooldown, showSeconds: false))
             } else if s.remainingSeconds <= 0 {
                 setStatusIcon("lock.fill", fallbackText: " 0m left")
             } else {
@@ -157,22 +173,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         if !s.filteringActive {
-            modeInfoItem.title = (s.timerTicking == true)
-                ? "Mode: Free Mode (Non-CS Playing — Counting Down)"
-                : "Mode: Free Mode (Paused — CS Video or Idle)"
+            if s.timerTicking == true {
+                let screenTxt = activeTabs > 1 ? " (\(activeTabs) screens)" : ""
+                modeInfoItem.title = "Mode: Free Interval\(screenTxt) · \(formatCompact(intervalRem, showSeconds: true)) left"
+            } else {
+                modeInfoItem.title = "Mode: Free Interval (Paused — CS Video or Idle)"
+            }
             toggleFreeItem.title = "Stop Free Mode → Back to DevFocus"
             toggleFreeItem.isEnabled = true
+        } else if cooldown > 0 {
+            modeInfoItem.title = "Mode: DevFocus · 4h Cooldown (\(formatCompact(cooldown, showSeconds: false)) left)"
+            toggleFreeItem.title = "Cooldown Active — Next Interval in \(formatCompact(cooldown, showSeconds: false))"
+            toggleFreeItem.isEnabled = false
         } else if s.remainingSeconds > 0 {
             modeInfoItem.title = "Mode: DevFocus Active (Strict)"
-            toggleFreeItem.title = "Start Free / Other Mode"
+            toggleFreeItem.title = "Start Free Mode Interval (\(formatCompact(intervalRem, showSeconds: false)))"
             toggleFreeItem.isEnabled = true
         } else {
-            modeInfoItem.title = "Mode: DevFocus Locked (2h Used Up)"
-            toggleFreeItem.title = "2h Daily Limit Exhausted (Use Unlock)"
+            modeInfoItem.title = locked ? "Mode: DevFocus Locked (Commitment Lock)" : "Mode: DevFocus Locked (2h Used Up)"
+            toggleFreeItem.title = locked ? "Daily Limit Exhausted (Locked)" : "2h Daily Limit Exhausted (Use Unlock)"
             toggleFreeItem.isEnabled = false
         }
 
-        budgetInfoItem.title = "Other Topics Left: \(formatHMS(s.remainingSeconds)) / \(formatHMS(s.totalBudgetSeconds))"
+        let lockNote = locked ? " · 🔒 Locked until \(s.commitmentLockedUntil ?? "")" : ""
+        budgetInfoItem.title = "Daily Pool: \(formatHMS(s.remainingSeconds)) / \(formatHMS(s.totalBudgetSeconds))\(lockNote)"
         statsInfoItem.title = "Today: \(s.videosBlockedToday) blocked · \(s.videosAllowedToday) dev · \(s.adsBlockedToday) ads"
         btn.toolTip = "DevFocus OS — \(modeInfoItem.title)\n\(budgetInfoItem.title)"
     }

@@ -93,6 +93,8 @@ cat > "$TMP_PLIST" <<'EOF'
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>ThrottleInterval</key>
   <integer>3</integer>
 </dict>

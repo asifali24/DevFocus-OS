@@ -140,4 +140,18 @@ func TestProxyRejectsNonYouTubeAndSSRFTargets(t *testing.T) {
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for plain HTTP SSRF to 127.0.0.1:8788, got %d", rr.Code)
 	}
+
+	// Blocked Social Media, OTT, Distractions, and hidden Adult hosts return crisp 403 without leaking category names
+	for _, host := range []string{"instagram.com:443", "www.netflix.com:443", "cricbuzz.com:443", "pornhub.com:443", "www.xvideos.com:80"} {
+		req := httptest.NewRequest(http.MethodConnect, "http://"+host, nil)
+		req.Host = host
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "blocked by DevFocus OS") {
+			t.Fatalf("expected 403 'blocked by DevFocus OS' for %s, got %d: %q", host, rr.Code, rr.Body.String())
+		}
+		if strings.Contains(strings.ToLower(rr.Body.String()), "porn") || strings.Contains(strings.ToLower(rr.Body.String()), "adult") {
+			t.Fatalf("response for %s leaked internal category term: %q", host, rr.Body.String())
+		}
+	}
 }

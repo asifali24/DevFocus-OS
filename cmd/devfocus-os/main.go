@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"devfocus-os/internal/blocker"
 	"devfocus-os/internal/cert"
 	"devfocus-os/internal/macos"
 	"devfocus-os/internal/proxy"
@@ -43,6 +44,8 @@ func main() {
 		runFree(os.Args[2:])
 	case "unlock":
 		runUnlock(os.Args[2:])
+	case "lock":
+		runLock(os.Args[2:])
 	case "passwd":
 		runPasswd(os.Args[2:])
 	case "-h", "--help", "help":
@@ -60,10 +63,11 @@ func printUsage() {
 Usage:
   sudo devfocus-os install              Install root LaunchDaemon, Root CA, Master Password & system proxy
   sudo devfocus-os uninstall            Verify Master Password, disable proxy, remove daemon & CA
-  devfocus-os status                    Show live mode, 2h daily non-dev budget & stats
-  devfocus-os free start                Start using today's 2-hour non-dev allowance
+  devfocus-os status                    Show live mode, interval/cooldown, lock & 2h daily budget
+  devfocus-os free start                Start a Free Mode interval (default 30m max, 4h gap)
   devfocus-os free stop                 Stop Free Mode and return to strict DevFocus immediately
-  devfocus-os unlock [--minutes 30]     Enter Master Password to unlock extra non-dev time today
+  devfocus-os unlock [--minutes 30]     Enter Master Password to unlock extra time (blocked during lock)
+  devfocus-os lock [--days 30]          Activate Commitment Lock (cannot reset/unlock/uninstall until expiry)
   devfocus-os passwd                    Change Master Password
   devfocus-os daemon [--data-dir PATH] [--dev]
                                         Run proxy + control dashboard (used by LaunchDaemon or --dev testing)`)
@@ -98,6 +102,15 @@ func runDaemon(args []string) {
 	}
 
 	controlHandler := web.New(store, pAddr, cAddr)
+	if !*devMode && os.Geteuid() == 0 {
+		syncHosts := func() {
+			if err := blocker.SyncEtcHosts(store.Config().Sites); err != nil {
+				log.Printf("Warning: /etc/hosts site-blocker sync failed: %v", err)
+			}
+		}
+		controlHandler.SetOnConfigSaved(syncHosts)
+		syncHosts()
+	}
 	proxyHandler := proxy.New(store, ca, controlHandler)
 
 	controlSrv := &http.Server{
@@ -128,24 +141,38 @@ func runDaemon(args []string) {
 		}
 	}()
 
-	// macOS YouTube-Only Auto Proxy (PAC) Watchdog (re-enforces PAC every 5 seconds; never breaks non-YouTube internet!)
+	// macOS YouTube-Only Auto Proxy (PAC) & /etc/hosts Watchdog (boot-resilient across restarts!)
 	if !*devMode && cfg.EnforceSystemProxy {
 		pacURL := "http://" + cAddr + "/proxy.pac"
 		go func() {
 			// Wait until our own HTTP control server is ready before enabling PAC
-			_ = macos.WaitForDaemonHealthy(pAddr, cAddr, 5*time.Second)
-			if err := macos.EnsureAutoProxy(pacURL); err != nil {
-				log.Printf("Warning: initial PAC proxy setup failed: %v", err)
+			_ = macos.WaitForDaemonHealthy(pAddr, cAddr, 10*time.Second)
+			lastProxyErr := ""
+			applyPAC := func() {
+				if err := macos.EnsureAutoProxy(pacURL); err != nil {
+					if err.Error() != lastProxyErr {
+						log.Printf("PAC proxy watchdog waiting on network services: %v", err)
+						lastProxyErr = err.Error()
+					}
+				} else if lastProxyErr != "" {
+					log.Printf("PAC proxy watchdog recovered cleanly.")
+					lastProxyErr = ""
+				}
 			}
+			applyPAC()
 			ticker := time.NewTicker(5 * time.Second)
+			hostsTicker := time.NewTicker(30 * time.Second)
 			defer ticker.Stop()
+			defer hostsTicker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if err := macos.EnsureAutoProxy(pacURL); err != nil {
-						log.Printf("PAC proxy watchdog warning: %v", err)
+					applyPAC()
+				case <-hostsTicker.C:
+					if os.Geteuid() == 0 {
+						_ = blocker.SyncEtcHosts(store.Config().Sites)
 					}
 				}
 			}
@@ -212,7 +239,14 @@ func runInstall(args []string) {
 				}
 				if *limitMins != 120 {
 					cfg := store.Config()
-					if _, err := store.UpdateConfig(initPwd, *limitMins, cfg.AutoPauseIdleSeconds/60, cfg.Filter); err != nil {
+					if _, err := store.UpdateConfig(initPwd, state.ConfigUpdateParams{
+						DailyLimitMinutes: *limitMins,
+						IntervalMinutes:   cfg.IntervalDurationSeconds / 60,
+						CooldownMinutes:   cfg.CooldownGapSeconds / 60,
+						AutoPauseMinutes:  cfg.AutoPauseIdleSeconds / 60,
+						Filter:            cfg.Filter,
+						Sites:             &cfg.Sites,
+					}); err != nil {
 						log.Fatalf("Failed to set daily limit: %v", err)
 					}
 				}
@@ -237,7 +271,14 @@ func runInstall(args []string) {
 			}
 			if *limitMins != 120 {
 				cfg := store.Config()
-				if _, err := store.UpdateConfig(pwd1, *limitMins, cfg.AutoPauseIdleSeconds/60, cfg.Filter); err != nil {
+				if _, err := store.UpdateConfig(pwd1, state.ConfigUpdateParams{
+					DailyLimitMinutes: *limitMins,
+					IntervalMinutes:   cfg.IntervalDurationSeconds / 60,
+					CooldownMinutes:   cfg.CooldownGapSeconds / 60,
+					AutoPauseMinutes:  cfg.AutoPauseIdleSeconds / 60,
+					Filter:            cfg.Filter,
+					Sites:             &cfg.Sites,
+				}); err != nil {
 					log.Fatalf("Failed to set daily limit: %v", err)
 				}
 			}
@@ -319,7 +360,7 @@ func runUninstall(args []string) {
 		if err != nil {
 			log.Fatalf("Read password: %v", err)
 		}
-		if err := store.VerifyMasterPassword(pwd); err != nil {
+		if err := store.VerifyUninstallAllowed(pwd); err != nil {
 			fmt.Fprintf(os.Stderr, "✗ Uninstall denied: %v\n", err)
 			os.Exit(1)
 		}
@@ -335,6 +376,12 @@ func runUninstall(args []string) {
 		log.Printf("Warning disabling system proxy: %v", err)
 	} else {
 		fmt.Println("✓ Disabled macOS System Web/HTTPS Proxy.")
+	}
+
+	if err := blocker.RemoveEtcHostsBlock(); err != nil {
+		log.Printf("Warning cleaning /etc/hosts: %v", err)
+	} else {
+		fmt.Println("✓ Removed DevFocus OS website block entries from /etc/hosts.")
 	}
 
 	macos.UntrustRootCA(filepath.Join(*dataDir, "certs", "ca.crt"))
@@ -362,10 +409,42 @@ func runStatus(args []string) {
 	}
 	fmt.Printf("DevFocus OS Status (%s)\n", snap.Date)
 	fmt.Printf("  Mode:               %s\n", modeLabel)
-	fmt.Printf("  Non-Dev Remaining:  %s / %s\n", fmtHMS(snap.RemainingSeconds), fmtHMS(snap.TotalBudgetSeconds))
+	fmt.Printf("  Daily Remaining:    %s / %s\n", fmtHMS(snap.RemainingSeconds), fmtHMS(snap.TotalBudgetSeconds))
+	fmt.Printf("  Interval Remaining: %s / %s\n", fmtHMS(snap.IntervalRemainingSeconds), fmtHMS(snap.IntervalDurationSeconds))
+	if snap.CooldownRemainingSeconds > 0 {
+		fmt.Printf("  4h Cooldown Left:   %s\n", fmtHMS(snap.CooldownRemainingSeconds))
+	}
+	if snap.CommitmentLocked {
+		fmt.Printf("  Commitment Lock:    ACTIVE until %s (cannot reset/unlock/uninstall)\n", snap.CommitmentLockedUntil)
+	}
 	fmt.Printf("  Used Today:         %s (Extra unlocked: %s)\n", fmtHMS(snap.UsedSeconds), fmtHMS(snap.ExtraGrantedSeconds))
+	fmt.Printf("  Active Non-CS Tabs: %d\n", snap.ActiveNonDevTabs)
 	fmt.Printf("  Videos Blocked:     %d  |  Allowed: %d  |  Ads Stripped: %d\n",
 		snap.VideosBlockedToday, snap.VideosAllowedToday, snap.AdsBlockedToday)
+}
+
+func runLock(args []string) {
+	fs := flag.NewFlagSet("lock", flag.ExitOnError)
+	apiURL := fs.String("api", "http://"+state.DefaultControlAddr, "Control server URL")
+	days := fs.Int64("days", state.DefaultCommitmentLockDays, "Number of days to lock (1-365, default 30)")
+	_ = fs.Parse(args)
+
+	fmt.Printf("WARNING: Activating a %d-day Commitment Lock prevents resetting timers, unlocking extra time,\n", *days)
+	fmt.Println("weakening rules, unblocking sites, or uninstalling DevFocus OS — EVEN WITH YOUR MASTER PASSWORD.")
+	pwd, err := macos.ReadPasswordHidden("Enter Master Password to confirm Commitment Lock: ")
+	if err != nil {
+		log.Fatalf("Read password: %v", err)
+	}
+
+	var snap state.StatusSnapshot
+	if err := apiPost(*apiURL+"/api/commitment-lock", map[string]any{
+		"password": pwd,
+		"days":     *days,
+	}, &snap); err != nil {
+		fmt.Fprintf(os.Stderr, "✗ Commitment Lock failed: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("✓ Commitment Lock ACTIVE until %s!\n", snap.CommitmentLockedUntil)
 }
 
 func runFree(args []string) {

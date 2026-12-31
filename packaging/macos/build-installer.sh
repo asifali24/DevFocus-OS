@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${VERSION:-1.5.0}"
+VERSION="${VERSION:-2.0.0}"
 PKG_ID="com.asif.devfocus-os.pkg"
 
 BUILD_DIR="$ROOT_DIR/build/pkg"
@@ -96,7 +96,7 @@ DevFocus OS — System-Wide YouTube Focus Daemon & Menu Bar App for macOS
 
 1. Double-click "Install DevFocus OS.pkg" to install.
    (If macOS Gatekeeper warns about an unsigned local package, Right-Click -> Open -> Open.)
-2. Follow the prompt to create your Master Password (min 6 characters).
+2. Follow the prompt to create your Master Password (min 8 characters).
 3. Look in your top macOS Menu Bar (next to the Battery & Wi-Fi icons) — DevFocus OS
    shows your live remaining time for non-dev YouTube topics!
 4. Click the Menu Bar timer anytime to:

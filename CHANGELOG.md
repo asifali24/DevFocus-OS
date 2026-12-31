@@ -1,0 +1,83 @@
+# Changelog
+
+All notable changes to **DevFocus OS** are documented in this file so any release or feature branch can be cleanly audited or reverted if needed.
+
+---
+
+## [2.0.0] — Branch `feature/v2-intervals-lock-site-blocker`
+
+### Added
+1. **Draggable & Hideable Floating YouTube Pill** (`internal/proxy/inject.go`)
+   - Drag the `#dfos-status-pill` anywhere on the screen (`pointerdown`/`pointermove`/`pointerup`), clamped inside the viewport and persisted in `localStorage`.
+   - Click `×` on the pill to hide it into a tiny semi-transparent corner restore button (`🛡`); click `🛡` anytime to bring it back.
+   - Displays current interval remaining, daily pool remaining, 4-hour cooldown countdown, and multi-screen active indicator.
+2. **Interval-Based Free Mode with 4-Hour Mandatory Cooldown** (`internal/state/store.go`, `internal/web/server.go`, `macos-app/main.swift`)
+   - Prevents burning the entire 2-hour daily allowance in one session.
+   - Default **30 minutes max per interval** (`intervalDurationSeconds = 1800`) followed by a mandatory **4-hour minimum cooldown gap** (`cooldownGapSeconds = 14400`) before the next interval can start.
+   - Survives daemon restarts, midnight rollovers, and system clock rollbacks.
+3. **Dynamic Commitment Lock (Default 30 Days)** (`internal/state/store.go`, `internal/web/server.go`, `cmd/devfocus-os/main.go`)
+   - Activate for 1–365 days (default 30 days) via Dashboard or `devfocus-os lock --days 30`.
+   - Once active, **even WITH the Master Password**, you cannot reset timers, unlock extra time, increase daily/interval limits, shorten the 4-hour cooldown, unhide Shorts, add custom topics/trusted channels, unblock websites, or run `sudo devfocus-os uninstall` until the lock expires.
+   - Lock can only be extended (never shortened) and resists daemon restarts and clock rollbacks.
+4. **Immediate Stop of Playing Non-CS Videos on Interval / Daily Limit End** (`internal/proxy/inject.go`)
+   - The instant an interval cap or daily allowance ends, any playing non-CS video or Short is immediately paused/muted and replaced with a fullscreen countdown overlay — without interrupting CS/programming videos.
+5. **Multi-Screen / Multi-Tab Non-CS Playback Tracking** (`internal/state/store.go`, `internal/proxy/inject.go`, `internal/web/server.go`)
+   - Each browser tab generates a persistent `tabId` (`sessionStorage`) and reports active video playback even when on a secondary monitor or background tab.
+   - If *any* screen/tab is playing a non-CS video, the timer counts down at **1x real time** (never double-counted, and a CS video on screen 1 never pauses a non-CS video playing on screen 2).
+   - Bounded to 64 tracked tabs with 18s stale pruning to prevent memory exhaustion.
+6. **OS-Level Website Blocker (Social Media, OTT, Distractions & Built-In Restricted Content)** (`internal/blocker/*`, `internal/proxy/proxy.go`, `internal/web/server.go`, `cmd/devfocus-os/main.go`)
+   - Dual-layer OS enforcement via symlink-safe atomic `/etc/hosts` sync (`0.0.0.0` + `::`) + macOS DNS cache flush (`dscacheutil` / `mDNSResponder`) AND PAC routing to local `403` block (zero TLS MITM on blocked sites; Name-Constrained YouTube-only Root CA remains untouched).
+   - Dashboard toggles for **Social Media**, **OTT & Streaming**, **Distraction Sites**, and **Custom Blocked Domains** (locked during Commitment Lock).
+   - Built-in restricted adult content blocking is permanently active internally by default and intentionally omitted from Dashboard UI and status APIs.
+   - Cleanly removed from `/etc/hosts` on authorized `sudo devfocus-os uninstall`.
+7. **Reliable Auto-Start Across macOS Restarts** (`internal/macos/system.go`, `cmd/devfocus-os/main.go`, `packaging/macos/scripts/postinstall`)
+   - Boot-resilient PAC + `/etc/hosts` watchdog recovers automatically when macOS boots before Wi-Fi initializes.
+   - Root `LaunchDaemon` (`RunAtLoad: true`, `KeepAlive: true`) and Aqua-session `LaunchAgent` (`LimitLoadToSessionType: Aqua`, `RunAtLoad: true`, `KeepAlive: true`) ensure both the daemon and Menu Bar timer auto-start on every reboot.
+
+### Security Audit & Hardening (v2.0.0)
+- Strict RFC-1123 domain validation (`ValidateDomain`) blocking IP addresses, numeric TLDs, newlines, quotes, JS payloads, and protected domains (`localhost`, `youtube.com`, `github.com`) from `/etc/hosts` and `/proxy.pac`.
+- Symlink-attack defense (`os.Lstat`) + mutex serialization + atomic `CreateTemp`/`fsync`/`Rename` for `/etc/hosts` writes.
+- CSRF (`X-DevFocus-Client: 1` + `Sec-Fetch-Site`), DNS-rebinding (`Host`), and exact-origin checks on all new endpoints (`/api/commitment-lock`, `/api/heartbeat`).
+- Commitment Lock anti-bypass checks preventing pre-disabled custom topics/channels from being enabled while locked, and monotonic timestamp anchoring resisting clock rollback.
+- Zero `innerHTML` in YouTube injected script (full Trusted Types compliance) and zero leakage of hidden internal blocklists in Dashboard HTML or JSON APIs.
+
+---
+
+## [1.5.0] — Tag `v1.5.0` (`main` @ `0613f99`)
+
+### Security Hardening
+- X.509 **Name-Constrained Root CA** (`PermittedDNSDomainsCritical: true` restricted strictly to `youtube.com`, `youtu.be`, `youtube-nocookie.com`) with automatic rotation of legacy unconstrained CAs.
+- Strict YouTube-only proxy pinning (SNI + inner `Host` + port `443`), blocking SSRF and open-proxy abuse with `403`.
+- Hardened Control API (`127.0.0.1:8788`) against DNS rebinding, wildcard localhost origins, and CSRF; read-only `GET /api/status` + `POST /api/heartbeat`; strict `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`.
+- Persisted exponential-backoff password lockout (`60s -> 5m -> 15m`), 8-character minimum password, PBKDF2-HMAC-SHA256 (600k iterations), atomic config/state writes, `--password-stdin` in installer, and server-side anti-spoof playback hold.
+
+---
+
+## [1.4.2] — Initial Stable Release (`main`)
+
+- Isolated `dfos-*` DOM namespace eliminating flickering conflicts with the paused Chrome extension.
+- Synchronous 0ms embedded topic rules bootstrap, YouTube Service Worker neutralization, and YouTube-only Auto Proxy (PAC) ensuring non-YouTube internet never breaks.
+- Native macOS Menu Bar app (`DevFocus OS.app`) + Universal `.pkg`/`.dmg` installers.
+
+---
+
+## How to Revert / Roll Back
+
+Because `v1.5.0` is tagged on `main` and `v2.0.0` lives on its own branch (`feature/v2-intervals-lock-site-blocker`):
+
+- **Switch back to stable `v1.5.0` immediately:**
+  ```bash
+  git checkout main
+  # or exact tag:
+  git checkout v1.5.0
+  make pkg
+  ```
+- **Revert a specific commit on this branch without losing history:**
+  ```bash
+  git revert <commit-sha>
+  ```
+- **Delete the v2.0.0 feature branch if no longer needed:**
+  ```bash
+  git checkout main
+  git branch -D feature/v2-intervals-lock-site-blocker
+  ```

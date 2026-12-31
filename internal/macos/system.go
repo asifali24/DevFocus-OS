@@ -154,6 +154,8 @@ func InstallLaunchDaemon(binaryPath, dataDir, proxyAddr, controlAddr string) err
   <true/>
   <key>ThrottleInterval</key>
   <integer>2</integer>
+  <key>WorkingDirectory</key>
+  <string>/var/db/devfocus-os</string>
   <key>StandardOutPath</key>
   <string>%s</string>
   <key>StandardErrorPath</key>

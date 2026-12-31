@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"devfocus-os/internal/blocker"
 	"devfocus-os/internal/cert"
 	"devfocus-os/internal/state"
 	"devfocus-os/internal/topics"
@@ -16,11 +17,17 @@ const ClientHeader = "X-DevFocus-Client"
 // Server exposes the DevFocus OS Control API and Web Dashboard on both
 // http://127.0.0.1:8788 and https://www.youtube.com/__devfocus__/.
 type Server struct {
-	store       *state.Store
-	proxyAddr   string
-	controlAddr string
-	controlPort string
-	mux         *http.ServeMux
+	store         *state.Store
+	proxyAddr     string
+	controlAddr   string
+	controlPort   string
+	onConfigSaved func()
+	mux           *http.ServeMux
+}
+
+// SetOnConfigSaved registers a callback invoked after config updates (e.g. to sync /etc/hosts).
+func (s *Server) SetOnConfigSaved(fn func()) {
+	s.onConfigSaved = fn
 }
 
 // New creates a new Control API & Dashboard HTTP handler.
@@ -63,6 +70,7 @@ func New(store *state.Store, proxyAddr, controlAddr string) *Server {
 		s.mux.HandleFunc(prefix+"/free/start", s.handleFreeStart)
 		s.mux.HandleFunc(prefix+"/free/stop", s.handleFreeStop)
 		s.mux.HandleFunc(prefix+"/unlock", s.handleUnlock)
+		s.mux.HandleFunc(prefix+"/commitment-lock", s.handleCommitmentLock)
 		s.mux.HandleFunc(prefix+"/config", s.handleConfig)
 		s.mux.HandleFunc(prefix+"/password", s.handlePassword)
 		s.mux.HandleFunc(prefix+"/setup-password", s.handleSetupPassword)
@@ -146,24 +154,16 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Active bool `json:"active"`
-		NonDev bool `json:"nonDev"`
+		TabID  string `json:"tabId"`
+		Active bool   `json:"active"`
+		NonDev bool   `json:"nonDev"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
 		return
 	}
-	if req.Active {
-		if req.NonDev {
-			s.store.TouchNonDevActivity()
-		} else {
-			s.store.TouchActivity()
-			s.store.PauseNonDevActivity()
-		}
-	} else {
-		s.store.PauseNonDevActivity()
-	}
-	writeJSON(w, http.StatusOK, s.store.Status())
+	snap := s.store.RecordTabHeartbeat(req.TabID, req.Active, req.NonDev)
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *Server) handleRules(w http.ResponseWriter, r *http.Request) {
@@ -226,25 +226,62 @@ func (s *Server) handleUnlock(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
+func (s *Server) handleCommitmentLock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+		Days     int64  `json:"days"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
+	if req.Days == 0 {
+		req.Days = state.DefaultCommitmentLockDays
+	}
+	snap, err := s.store.ActivateCommitmentLock(req.Password, req.Days)
+	if err != nil {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		return
 	}
 	var req struct {
-		Password          string                `json:"password"`
-		DailyLimitMinutes int64                 `json:"dailyLimitMinutes"`
-		AutoPauseMinutes  int64                 `json:"autoPauseMinutes"`
-		Filter            topics.FilterSettings `json:"filter"`
+		Password          string                     `json:"password"`
+		DailyLimitMinutes int64                      `json:"dailyLimitMinutes"`
+		IntervalMinutes   int64                      `json:"intervalMinutes"`
+		CooldownMinutes   int64                      `json:"cooldownMinutes"`
+		AutoPauseMinutes  int64                      `json:"autoPauseMinutes"`
+		Filter            topics.FilterSettings      `json:"filter"`
+		Sites             *blocker.SiteBlockSettings `json:"sites"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 65536)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
 		return
 	}
-	snap, err := s.store.UpdateConfig(req.Password, req.DailyLimitMinutes, req.AutoPauseMinutes, req.Filter)
+	snap, err := s.store.UpdateConfig(req.Password, state.ConfigUpdateParams{
+		DailyLimitMinutes: req.DailyLimitMinutes,
+		IntervalMinutes:   req.IntervalMinutes,
+		CooldownMinutes:   req.CooldownMinutes,
+		AutoPauseMinutes:  req.AutoPauseMinutes,
+		Filter:            req.Filter,
+		Sites:             req.Sites,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
+	}
+	if s.onConfigSaved != nil {
+		go s.onConfigSaved()
 	}
 	writeJSON(w, http.StatusOK, snap)
 }
@@ -297,21 +334,7 @@ func (s *Server) handleProxyPAC(w http.ResponseWriter, r *http.Request) {
 	if proxyAddr == "" {
 		proxyAddr = state.DefaultProxyAddr
 	}
-	pac := `function FindProxyForURL(url, host) {
-  host = (host || "").toLowerCase();
-  if (
-    host === "youtube.com" ||
-    host === "www.youtube.com" ||
-    host === "m.youtube.com" ||
-    host === "music.youtube.com" ||
-    host === "youtu.be" ||
-    host === "www.youtube-nocookie.com"
-  ) {
-    return "PROXY ` + proxyAddr + `";
-  }
-  return "DIRECT";
-}
-`
+	pac := blocker.BuildPACScript(proxyAddr, s.store.Config().Sites)
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -438,12 +461,14 @@ const dashboardHTML = `<!DOCTYPE html>
 
   <div class="grid">
     <div class="card">
-      <h2>Daily Non-Dev Allowance (2h/day)</h2>
+      <h2>Interval &amp; Daily Non-Dev Allowance</h2>
       <div id="timer-val" class="big-timer">--:--:--</div>
       <div id="timer-sub" class="sub">Loading...</div>
+      <div id="interval-sub" class="sub" style="color:#38bdf8;margin-top:4px;font-weight:600;"></div>
+      <div id="cooldown-banner" style="display:none;margin-top:10px;padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.14);border:1px solid rgba(248,113,113,0.4);color:#fca5a5;font-size:12px;font-weight:600;"></div>
       <div class="bar-bg"><div id="budget-bar" class="bar-fill" style="width:100%"></div></div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;">
-        <button id="toggle-free-btn" class="btn amber">Start Free / Other Mode</button>
+        <button id="toggle-free-btn" class="btn amber">Start Free Mode Interval</button>
         <a href="https://www.youtube.com" target="_blank" class="btn" style="text-decoration:none;">Open YouTube</a>
       </div>
       <div id="free-msg" class="msg"></div>
@@ -451,19 +476,43 @@ const dashboardHTML = `<!DOCTYPE html>
 
     <div class="card">
       <h2>Unlock Extra Time (Master Password)</h2>
-      <div class="sub" style="margin-bottom:12px;">Once your 2-hour daily allowance is exhausted, only your Master Password can grant extra time.</div>
-      <label>Master Password</label>
-      <input id="unlock-pwd" type="password" placeholder="Enter Master Password" />
-      <label>Extra Time to Grant Today</label>
-      <select id="unlock-mins">
-        <option value="15">+15 minutes</option>
-        <option value="30" selected>+30 minutes</option>
-        <option value="60">+60 minutes</option>
-        <option value="120">+120 minutes</option>
-      </select>
-      <button id="unlock-btn" class="btn primary" style="width:100%;">Unlock &amp; Start Free Mode</button>
-      <div id="unlock-msg" class="msg"></div>
+      <div id="unlock-locked-banner" style="display:none;padding:12px;border-radius:12px;background:rgba(239,68,68,0.14);border:1px solid rgba(248,113,113,0.45);color:#fca5a5;font-size:13px;margin-bottom:12px;"></div>
+      <div id="unlock-form">
+        <div class="sub" style="margin-bottom:12px;">Once your daily allowance is exhausted, only your Master Password can grant extra time (disabled during Commitment Lock).</div>
+        <label>Master Password</label>
+        <input id="unlock-pwd" type="password" placeholder="Enter Master Password" />
+        <label>Extra Time to Grant Today</label>
+        <select id="unlock-mins">
+          <option value="15">+15 minutes</option>
+          <option value="30" selected>+30 minutes</option>
+          <option value="60">+60 minutes</option>
+          <option value="120">+120 minutes</option>
+        </select>
+        <button id="unlock-btn" class="btn primary" style="width:100%;">Unlock &amp; Start Free Mode</button>
+        <div id="unlock-msg" class="msg"></div>
+      </div>
     </div>
+  </div>
+
+  <div class="card" style="margin-bottom:20px;border-color:rgba(245,158,11,0.45);">
+    <h2>🔒 Dynamic Commitment Lock (Default 30 Days)</h2>
+    <div id="commit-status" class="sub" style="margin-bottom:12px;">When enabled, you CANNOT reset timers, unlock extra time, relax topic/site rules, or uninstall DevFocus OS until the lock expires — even with your Master Password.</div>
+    <div class="row-2">
+      <div>
+        <label>Lock Duration (days, 1–365)</label>
+        <input id="commit-days" type="number" min="1" max="365" value="30" />
+      </div>
+      <div>
+        <label>Master Password</label>
+        <input id="commit-pwd" type="password" placeholder="Enter Master Password to lock" />
+      </div>
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;color:var(--text);font-size:12px;margin:4px 0 12px;cursor:pointer;">
+      <input id="commit-confirm" type="checkbox" style="width:auto;margin:0;" />
+      I understand this lock CANNOT be removed or shortened early, even with my Master Password.
+    </label>
+    <button id="commit-btn" class="btn amber">Activate Commitment Lock</button>
+    <div id="commit-msg" class="msg"></div>
   </div>
 
   <div class="card" style="margin-bottom:20px;">
@@ -476,11 +525,21 @@ const dashboardHTML = `<!DOCTYPE html>
   </div>
 
   <div class="card" style="margin-bottom:20px;">
-    <h2>Topic Packs &amp; Protection Rules (Master Password Required to Save)</h2>
+    <h2>Topic Packs, Intervals &amp; Blocked Websites (Master Password Required to Save)</h2>
     <div class="row-2">
       <div>
-        <label>Daily Non-Dev Allowance (minutes)</label>
+        <label>Daily Non-Dev Allowance (minutes, default 120)</label>
         <input id="cfg-limit" type="number" min="0" max="720" value="120" />
+      </div>
+      <div>
+        <label>Max Minutes Per Single Interval (default 30)</label>
+        <input id="cfg-interval" type="number" min="5" max="240" value="30" />
+      </div>
+    </div>
+    <div class="row-2">
+      <div>
+        <label>Minimum Cooldown Gap Between Intervals (minutes, default 240 = 4h)</label>
+        <input id="cfg-cooldown" type="number" min="15" max="1440" value="240" />
       </div>
       <div>
         <label>Auto-Pause Free Mode After Idle (minutes)</label>
@@ -496,6 +555,15 @@ const dashboardHTML = `<!DOCTYPE html>
       <label><input id="t-noise" type="checkbox" checked /> Exclude Gaming/Noise Collisions</label>
       <label><input id="t-pill" type="checkbox" checked /> Show Floating Pill</label>
     </div>
+
+    <label style="margin-top:8px;color:#38bdf8;font-weight:700;">OS-Level Website Blocker (Social Media, OTT &amp; Distractions)</label>
+    <div class="toggles" style="margin-top:6px;">
+      <label><input id="s-social" type="checkbox" checked /> Block Social Media (Instagram, X, Facebook, Reddit, TikTok...)</label>
+      <label><input id="s-ott" type="checkbox" checked /> Block OTT &amp; Streaming (Netflix, Prime, Hotstar, JioCinema, Twitch...)</label>
+      <label><input id="s-distract" type="checkbox" checked /> Block Distraction Sites (9GAG, Cricbuzz, Dream11, gaming portals...)</label>
+    </div>
+    <label>Additional Custom Blocked Domains (comma-separated, e.g. news.ycombinator.com, chess.com)</label>
+    <input id="s-custom" type="text" placeholder="e.g. instagram.com, netflix.com, example.com" />
 
     <label>15 Built-in Programming &amp; CS Topic Packs</label>
     <div id="topics-grid" class="topics-grid"></div>
@@ -609,6 +677,8 @@ const dashboardHTML = `<!DOCTYPE html>
 
   function populateForm(s) {
     document.getElementById('cfg-limit').value = Math.round((s.dailyLimitSeconds || 7200) / 60);
+    document.getElementById('cfg-interval').value = Math.round((s.intervalDurationSeconds || 1800) / 60);
+    document.getElementById('cfg-cooldown').value = Math.round((s.cooldownGapSeconds || 14400) / 60);
     document.getElementById('cfg-idle').value = Math.round((s.autoPauseIdleSeconds || 300) / 60);
     var f = s.filter || {};
     document.getElementById('t-shorts').checked = Boolean(f.hideShorts);
@@ -619,6 +689,11 @@ const dashboardHTML = `<!DOCTYPE html>
     document.getElementById('t-pill').checked = Boolean(f.showStatusPill);
     document.getElementById('cfg-custom').value = (f.customTopics || []).filter(function (x) { return x.enabled; }).map(function (x) { return x.label; }).join(', ');
     document.getElementById('cfg-channels').value = (f.trustedChannels || []).filter(function (x) { return x.enabled; }).map(function (x) { return x.name; }).join(', ');
+    var sites = s.sites || {};
+    document.getElementById('s-social').checked = sites.blockSocialMedia !== false;
+    document.getElementById('s-ott').checked = sites.blockOtt !== false;
+    document.getElementById('s-distract').checked = sites.blockDistractions !== false;
+    document.getElementById('s-custom').value = (sites.customBlockedDomains || []).join(', ');
     renderTopics(f.disabledBuiltinTopics || []);
     formPopulated = true;
   }
@@ -627,14 +702,54 @@ const dashboardHTML = `<!DOCTYPE html>
     currentStatus = s;
     document.getElementById('setup-card').style.display = s.passwordConfigured ? 'none' : 'block';
     var isFree = !s.filteringActive;
+    var cd = s.cooldownRemainingSeconds || 0;
     var pill = document.getElementById('mode-pill');
-    pill.textContent = isFree ? '● Free / Other Mode Active' : '● DevFocus Active (Strict)';
-    pill.className = isFree ? 'pill free' : 'pill';
+    if (isFree) {
+      pill.textContent = '● Free Mode Interval Active' + (s.activeNonDevTabs > 0 ? ' (' + s.activeNonDevTabs + ' screen' + (s.activeNonDevTabs > 1 ? 's' : '') + ' playing)' : '');
+      pill.className = 'pill free';
+    } else if (cd > 0) {
+      pill.textContent = '● DevFocus Active · Cooldown ' + fmtHMS(cd);
+      pill.className = 'pill';
+    } else {
+      pill.textContent = '● DevFocus Active (Strict)';
+      pill.className = 'pill';
+    }
 
     document.getElementById('timer-val').textContent = fmtHMS(s.remainingSeconds);
     var usedMin = Math.floor((s.usedSeconds || 0) / 60);
     var totalMin = Math.floor((s.totalBudgetSeconds || 7200) / 60);
-    document.getElementById('timer-sub').textContent = 'Used ' + usedMin + 'm of ' + totalMin + 'm today (' + s.date + ')';
+    document.getElementById('timer-sub').textContent = 'Daily pool: used ' + usedMin + 'm of ' + totalMin + 'm (' + s.date + ')';
+
+    var intMaxMin = Math.round((s.intervalDurationSeconds || 1800) / 60);
+    var cdHours = ((s.cooldownGapSeconds || 14400) / 3600).toFixed(1).replace(/\.0$/, '');
+    document.getElementById('interval-sub').textContent = 'Current interval left: ' + fmtHMS(s.intervalRemainingSeconds) + ' (max ' + intMaxMin + 'm / interval · ' + cdHours + 'h min gap)';
+
+    var cdBanner = document.getElementById('cooldown-banner');
+    if (cd > 0) {
+      cdBanner.style.display = 'block';
+      cdBanner.textContent = '⏳ Mandatory Cooldown Active — Next Free Mode interval unlocks in ' + fmtHMS(cd);
+    } else {
+      cdBanner.style.display = 'none';
+    }
+
+    var unlockBanner = document.getElementById('unlock-locked-banner');
+    var unlockForm = document.getElementById('unlock-form');
+    var commitStatus = document.getElementById('commit-status');
+    var commitBtn = document.getElementById('commit-btn');
+    if (s.commitmentLocked) {
+      unlockBanner.style.display = 'block';
+      unlockBanner.textContent = '🔒 Commitment Lock Active until ' + s.commitmentLockedUntil + '. Extra time unlocks, timer resets, rule relaxations, and uninstall are disabled even with your Master Password.';
+      unlockForm.style.display = 'none';
+      commitStatus.textContent = '🔒 ACTIVE until ' + s.commitmentLockedUntil + ' (' + Math.ceil((s.commitmentRemainingSeconds || 0) / 86400) + ' days remaining). You may only extend it further.';
+      commitStatus.style.color = '#fbbf24';
+      commitBtn.textContent = 'Extend Commitment Lock';
+    } else {
+      unlockBanner.style.display = 'none';
+      unlockForm.style.display = 'block';
+      commitStatus.textContent = 'Not locked. Activate to prevent timer resets, extra-time unlocks, rule weakening, and uninstall for N days (default 30) — even with your Master Password.';
+      commitStatus.style.color = '';
+      commitBtn.textContent = 'Activate Commitment Lock';
+    }
 
     var pct = s.totalBudgetSeconds > 0 ? Math.max(0, Math.min(100, (s.remainingSeconds / s.totalBudgetSeconds) * 100)) : 0;
     var bar = document.getElementById('budget-bar');
@@ -646,12 +761,16 @@ const dashboardHTML = `<!DOCTYPE html>
       btn.textContent = 'Stop Free Mode & Return to DevFocus';
       btn.className = 'btn green';
       btn.disabled = false;
+    } else if (cd > 0) {
+      btn.textContent = 'Cooldown Active (' + fmtHMS(cd) + ')';
+      btn.className = 'btn';
+      btn.disabled = true;
     } else if (s.remainingSeconds > 0) {
-      btn.textContent = 'Start Free / Other Mode';
+      btn.textContent = 'Start Free Mode Interval';
       btn.className = 'btn amber';
       btn.disabled = false;
     } else {
-      btn.textContent = 'Daily 2h Limit Exhausted (Use Password Unlock →)';
+      btn.textContent = s.commitmentLocked ? 'Daily Limit Exhausted (Locked 🔒)' : 'Daily 2h Limit Exhausted (Use Password Unlock →)';
       btn.className = 'btn';
       btn.disabled = true;
     }
@@ -736,6 +855,33 @@ const dashboardHTML = `<!DOCTYPE html>
       });
   });
 
+  document.getElementById('commit-btn').addEventListener('click', function () {
+    var msg = document.getElementById('commit-msg');
+    msg.textContent = '';
+    if (!document.getElementById('commit-confirm').checked) {
+      msg.className = 'msg err';
+      msg.textContent = 'Please check the confirmation box first.';
+      return;
+    }
+    var days = Number(document.getElementById('commit-days').value || 30);
+    fetch(API + '/commitment-lock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-DevFocus-Client': '1' },
+      body: JSON.stringify({
+        password: document.getElementById('commit-pwd').value,
+        days: days
+      })
+    }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
+      .then(function (res) {
+        if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Failed'; return; }
+        document.getElementById('commit-pwd').value = '';
+        document.getElementById('commit-confirm').checked = false;
+        msg.className = 'msg ok';
+        msg.textContent = 'Commitment Lock activated until ' + res.d.commitmentLockedUntil + '!';
+        renderStatus(res.d);
+      });
+  });
+
   document.getElementById('save-cfg-btn').addEventListener('click', function () {
     var msg = document.getElementById('cfg-msg');
     msg.textContent = '';
@@ -749,6 +895,7 @@ const dashboardHTML = `<!DOCTYPE html>
     var trustedChannels = document.getElementById('cfg-channels').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean).map(function (s) {
       return { id: s.toLowerCase(), name: s, enabled: true };
     });
+    var customDomains = document.getElementById('s-custom').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
 
     fetch(API + '/config', {
       method: 'POST',
@@ -756,6 +903,8 @@ const dashboardHTML = `<!DOCTYPE html>
       body: JSON.stringify({
         password: document.getElementById('cfg-pwd').value,
         dailyLimitMinutes: Number(document.getElementById('cfg-limit').value),
+        intervalMinutes: Number(document.getElementById('cfg-interval').value),
+        cooldownMinutes: Number(document.getElementById('cfg-cooldown').value),
         autoPauseMinutes: Number(document.getElementById('cfg-idle').value),
         filter: {
           disabledBuiltinTopics: disabled,
@@ -767,6 +916,12 @@ const dashboardHTML = `<!DOCTYPE html>
           blockAds: document.getElementById('t-ads').checked,
           excludeGamingNoise: document.getElementById('t-noise').checked,
           showStatusPill: document.getElementById('t-pill').checked
+        },
+        sites: {
+          blockSocialMedia: document.getElementById('s-social').checked,
+          blockOtt: document.getElementById('s-ott').checked,
+          blockDistractions: document.getElementById('s-distract').checked,
+          customBlockedDomains: customDomains
         }
       })
     }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
@@ -774,7 +929,8 @@ const dashboardHTML = `<!DOCTYPE html>
         if (!res.ok) { msg.className = 'msg err'; msg.textContent = res.d.error || 'Save failed'; return; }
         document.getElementById('cfg-pwd').value = '';
         msg.className = 'msg ok';
-        msg.textContent = 'Settings saved and applied live!';
+        msg.textContent = 'Settings & website blocks saved and applied live!';
+        formPopulated = false;
         renderStatus(res.d);
       });
   });
