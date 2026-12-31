@@ -14,15 +14,26 @@ import (
 )
 
 const (
-	LaunchDaemonLabel = "com.asif.devfocus-os"
-	LaunchDaemonPlist = "/Library/LaunchDaemons/com.asif.devfocus-os.plist"
-	LaunchAgentLabel  = "com.asif.devfocus-os.ui"
-	LaunchAgentPlist  = "/Library/LaunchAgents/com.asif.devfocus-os.ui.plist"
-	MenuBarAppPath    = "/Applications/DevFocus OS.app"
-	InstalledBinary   = "/usr/local/bin/devfocus-os"
-	DefaultDataDir    = "/var/db/devfocus-os"
-	LogPath           = "/var/log/devfocus-os.log"
+	LaunchDaemonLabel     = "com.asif.devfocus-os"
+	LaunchDaemonPlist     = "/Library/LaunchDaemons/com.asif.devfocus-os.plist"
+	LaunchAgentLabel      = "com.asif.devfocus-os.ui"
+	LaunchAgentPlist      = "/Library/LaunchAgents/com.asif.devfocus-os.ui.plist"
+	MenuBarAppPath        = "/Applications/DevFocus OS.app"
+	InstalledBinary       = "/usr/local/bin/devfocus-os"
+	DefaultDataDir        = "/var/db/devfocus-os"
+	LogPath               = "/var/log/devfocus-os.log"
+	SystemConfigPlistPath = "/Library/Preferences/SystemConfiguration/preferences.plist"
 )
+
+// FileSignature returns a lightweight (modTimeUnixNano, size, ok) fingerprint using a single stat syscall.
+// Watching preferences.plist and /etc/hosts with FileSignature avoids spawning thousands of subprocesses/hour.
+func FileSignature(path string) (int64, int64, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	return info.ModTime().UnixNano(), info.Size(), true
+}
 
 // ListActiveNetworkServices returns enabled macOS network service names (e.g. "Wi-Fi", "USB 10/100/1000 LAN").
 func ListActiveNetworkServices() ([]string, error) {

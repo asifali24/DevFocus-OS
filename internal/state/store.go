@@ -421,6 +421,14 @@ func (s *Store) Tick() {
 	}
 }
 
+// NeedsFastTick returns true when Free Mode is active so the daemon ticks every 1s;
+// when false (strict DevFocus), the daemon sleeps longer for near-zero idle CPU.
+func (s *Store) NeedsFastTick() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.st.Mode == ModeFreeSession
+}
+
 // TouchActivity records general YouTube activity without charging CS time.
 func (s *Store) TouchActivity() {
 	s.mu.Lock()

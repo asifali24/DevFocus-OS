@@ -127,52 +127,80 @@ func runDaemon(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// 1-second budget ticker
+	// Adaptive budget ticker: 1s while Free Mode is active, 15s idle sleep in strict DevFocus (near-zero CPU)
 	go func() {
-		ticker := time.NewTicker(1 * time.Second)
-		defer ticker.Stop()
+		timer := time.NewTimer(1 * time.Second)
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				store.Tick()
+				if store.NeedsFastTick() {
+					timer.Reset(1 * time.Second)
+				} else {
+					timer.Reset(15 * time.Second)
+				}
 			}
 		}
 	}()
 
-	// macOS YouTube-Only Auto Proxy (PAC) & /etc/hosts Watchdog (boot-resilient across restarts!)
+	// Zero-fork macOS Proxy (PAC) & /etc/hosts Watchdog:
+	// Uses lightweight stat() checks every 3s (0 subprocesses/hr when unchanged!) and immediately re-enforces
+	// PAC or /etc/hosts if network preferences or /etc/hosts are modified.
 	if !*devMode && cfg.EnforceSystemProxy {
 		pacURL := "http://" + cAddr + "/proxy.pac"
 		go func() {
-			// Wait until our own HTTP control server is ready before enabling PAC
 			_ = macos.WaitForDaemonHealthy(pAddr, cAddr, 10*time.Second)
 			lastProxyErr := ""
+			var lastNetMtime, lastNetSize int64
+			var lastHostsMtime, lastHostsSize int64
+			lastFullCheck := time.Time{}
+
 			applyPAC := func() {
 				if err := macos.EnsureAutoProxy(pacURL); err != nil {
 					if err.Error() != lastProxyErr {
 						log.Printf("PAC proxy watchdog waiting on network services: %v", err)
 						lastProxyErr = err.Error()
 					}
-				} else if lastProxyErr != "" {
+					return
+				}
+				if lastProxyErr != "" {
 					log.Printf("PAC proxy watchdog recovered cleanly.")
 					lastProxyErr = ""
 				}
+				lastNetMtime, lastNetSize, _ = macos.FileSignature(macos.SystemConfigPlistPath)
+				lastFullCheck = time.Now()
 			}
+
+			applyHosts := func() {
+				if os.Geteuid() != 0 {
+					return
+				}
+				_ = blocker.SyncEtcHosts(store.Config().Sites)
+				lastHostsMtime, lastHostsSize, _ = macos.FileSignature(blocker.EtcHostsPath)
+			}
+
 			applyPAC()
-			ticker := time.NewTicker(5 * time.Second)
-			hostsTicker := time.NewTicker(30 * time.Second)
+			applyHosts()
+
+			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
-			defer hostsTicker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					applyPAC()
-				case <-hostsTicker.C:
+					nm, ns, netOK := macos.FileSignature(macos.SystemConfigPlistPath)
+					if lastProxyErr != "" || !netOK || nm != lastNetMtime || ns != lastNetSize || time.Since(lastFullCheck) >= 10*time.Minute {
+						applyPAC()
+					}
 					if os.Geteuid() == 0 {
-						_ = blocker.SyncEtcHosts(store.Config().Sites)
+						hm, hs, hostsOK := macos.FileSignature(blocker.EtcHostsPath)
+						if !hostsOK || hm != lastHostsMtime || hs != lastHostsSize {
+							applyHosts()
+						}
 					}
 				}
 			}

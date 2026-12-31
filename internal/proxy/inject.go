@@ -1169,13 +1169,13 @@ const injectedJSTemplate = `
         if (!statusState.filteringActive) {
           fetch(API_BASE + '/free/stop', { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
             .then(function (r) { return r.json(); })
-            .then(function (s) { statusState = s; enforceActiveVideoStop(); runScan(true); });
+            .then(function (s) { statusState = s; enforceActiveVideoStop(); runScan(true); scheduleNextSync(); });
         } else if ((statusState.cooldownRemainingSeconds || 0) > 0) {
           return;
         } else if (statusState.remainingSeconds > 0) {
           fetch(API_BASE + '/free/start', { method: 'POST', headers: { 'X-DevFocus-Client': '1' } })
             .then(function (r) { return r.json(); })
-            .then(function (s) { if (!s.error) { statusState = s; enforceActiveVideoStop(); runScan(true); } });
+            .then(function (s) { if (!s.error) { statusState = s; enforceActiveVideoStop(); runScan(true); scheduleNextSync(); } });
         } else if (!statusState.commitmentLocked) {
           openUnlockModal();
         }
@@ -1243,6 +1243,26 @@ const injectedJSTemplate = `
     btnEl.disabled = btnDisabled;
   }
 
+  var syncTimer = null;
+  var adCheckTimer = null;
+  var playerObserver = null;
+  var observedPlayerEl = null;
+
+  function scheduleNextSync() {
+    if (syncTimer) clearTimeout(syncTimer);
+    // Adaptive status sync: 2.5s in Free Mode (live multi-screen tracking & instant stop),
+    // 12s in strict DevFocus when visible, and paused completely when hidden in strict mode!
+    var delay = !statusState.filteringActive ? 2500 : 12000;
+    syncTimer = setTimeout(function () {
+      syncTimer = null;
+      if (document.hidden && statusState.filteringActive) {
+        scheduleNextSync();
+        return;
+      }
+      syncStatus();
+    }, delay);
+  }
+
   function syncStatus() {
     var ps = detectCurrentPageState();
     var reqPromise = !statusState.filteringActive
@@ -1271,7 +1291,32 @@ const injectedJSTemplate = `
           renderStatusPill();
         }
       })
-      .catch(function () {});
+      .catch(function () {})
+      .then(function () { scheduleNextSync(); });
+  }
+
+  // Event-driven player ad observer: ZERO continuous 500ms polling when no ad is playing!
+  function ensurePlayerAdObserver() {
+    var player = document.querySelector('#movie_player') || document.querySelector('.html5-video-player');
+    if (!player || player === observedPlayerEl) return;
+    if (playerObserver) playerObserver.disconnect();
+    observedPlayerEl = player;
+    playerObserver = new MutationObserver(function () {
+      if (!statusState.filter || !statusState.filter.blockAds) return;
+      var isAd = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
+      handlePlayerAd(true);
+      if (isAd && !adCheckTimer) {
+        adCheckTimer = setInterval(function () {
+          var stillAd = player.classList.contains('ad-showing') || player.classList.contains('ad-interrupting');
+          handlePlayerAd(Boolean(statusState.filter && statusState.filter.blockAds));
+          if (!stillAd) {
+            clearInterval(adCheckTimer);
+            adCheckTimer = null;
+          }
+        }, 350);
+      }
+    });
+    playerObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
   }
 
   function startObserver() {
@@ -1306,31 +1351,46 @@ const injectedJSTemplate = `
     compiled = compileMatcher((statusState && statusState.filter) || {});
     applyDocumentClasses();
 
-    setInterval(syncStatus, 2500);
-    setInterval(function () {
-      if (statusState.filteringActive) {
-        enforceActiveVideoStop();
-        if (!document.hidden) runScan(false);
+    // Event-driven 0ms video playback guard (replaces 500ms polling loop!)
+    document.addEventListener('play', function () {
+      if (statusState.filteringActive) enforceActiveVideoStop();
+      ensurePlayerAdObserver();
+    }, true);
+    document.addEventListener('loadedmetadata', function () {
+      if (statusState.filteringActive) enforceActiveVideoStop();
+      ensurePlayerAdObserver();
+    }, true);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) {
+        syncStatus();
+        if (statusState.filteringActive) scheduleScan(false);
       }
-    }, 500);
-    setInterval(function () {
-      if (!document.hidden && statusState.filter && statusState.filter.blockAds) {
-        handlePlayerAd(true);
-      }
-    }, 500);
+    });
 
-    window.addEventListener('yt-navigate-finish', function () { enforceActiveVideoStop(); scheduleScan(true); });
-    window.addEventListener('yt-page-data-updated', function () { enforceActiveVideoStop(); scheduleScan(true); });
-    window.addEventListener('popstate', function () { enforceActiveVideoStop(); scheduleScan(true); });
+    // Adaptive status sync + light 5s safety fallback only when visible
+    scheduleNextSync();
+    setInterval(function () {
+      if (!document.hidden && statusState.filteringActive) {
+        enforceActiveVideoStop();
+        ensurePlayerAdObserver();
+        runScan(false);
+      }
+    }, 5000);
+
+    window.addEventListener('yt-navigate-finish', function () { ensurePlayerAdObserver(); enforceActiveVideoStop(); scheduleScan(true); });
+    window.addEventListener('yt-page-data-updated', function () { ensurePlayerAdObserver(); enforceActiveVideoStop(); scheduleScan(true); });
+    window.addEventListener('popstate', function () { ensurePlayerAdObserver(); enforceActiveVideoStop(); scheduleScan(true); });
 
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', function () {
         startObserver();
+        ensurePlayerAdObserver();
         enforceActiveVideoStop();
         runScan(true);
       });
     } else {
       startObserver();
+      ensurePlayerAdObserver();
       enforceActiveVideoStop();
       runScan(true);
     }

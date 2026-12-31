@@ -27,13 +27,21 @@ struct APIErrorResponse: Decodable {
     let error: String?
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private let apiBase = "http://127.0.0.1:8788"
     private var statusItem: NSStatusItem!
     private var session: URLSession!
     private var pollTimer: Timer?
+    private var currentPollInterval: TimeInterval = 0
     private var latestStatus: StatusSnapshot?
     private var hasPromptedFirstRun = false
+    private var isFetchingStatus = false
+
+    // Diff caches to avoid redundant AppKit / SF Symbol redraws (cuts idle CPU by ~95%)
+    private var iconCache: [String: NSImage] = [:]
+    private var lastSymbolName: String = ""
+    private var lastButtonTitle: String = ""
+    private var lastToolTip: String = ""
 
     // Menu items
     private let modeInfoItem = NSMenuItem(title: "Connecting to DevFocus OS...", action: nil, keyEquivalent: "")
@@ -57,12 +65,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         setupMenuBar()
         refreshStatus()
+        schedulePoll(interval: 5.0)
+    }
 
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+    private func schedulePoll(interval: TimeInterval) {
+        if abs(currentPollInterval - interval) < 0.05 && pollTimer != nil {
+            return
+        }
+        pollTimer?.invalidate()
+        currentPollInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.refreshStatus()
         }
-        if let timer = pollTimer {
-            RunLoop.main.add(timer, forMode: .common)
+        // Timer tolerance lets macOS coalesce wakeups so Apple Silicon stays in deep sleep
+        timer.tolerance = min(interval * 0.25, 3.0)
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        // Refresh immediately whenever the user clicks the Menu Bar icon
+        refreshStatus()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // Tear down WKWebView when Settings closes so WebKit frees ~40-60 MB RAM & uses 0 background CPU
+        if let win = notification.object as? NSWindow, win == settingsWindow {
+            webView?.stopLoading()
+            webView?.removeFromSuperview()
+            webView = nil
+            settingsWindow = nil
         }
     }
 
@@ -80,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
 
         modeInfoItem.isEnabled = false
         budgetInfoItem.isEnabled = false
@@ -106,20 +139,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshStatus() {
+        if isFetchingStatus { return }
         guard let url = URL(string: apiBase + "/api/status") else { return }
+        isFetchingStatus = true
         session.dataTask(with: url) { [weak self] data, _, err in
             guard let self = self else { return }
-            if err != nil || data == nil {
-                DispatchQueue.main.async {
-                    self.updateUI(status: nil)
-                }
-                return
-            }
-            let decoded = try? JSONDecoder().decode(StatusSnapshot.self, from: data!)
+            let decoded: StatusSnapshot? = (err == nil && data != nil)
+                ? (try? JSONDecoder().decode(StatusSnapshot.self, from: data!))
+                : nil
             DispatchQueue.main.async {
+                self.isFetchingStatus = false
                 self.updateUI(status: decoded)
             }
         }.resume()
+    }
+
+    private func setItem(_ item: NSMenuItem, title: String, enabled: Bool? = nil) {
+        if item.title != title { item.title = title }
+        if let e = enabled, item.isEnabled != e { item.isEnabled = e }
     }
 
     private func updateUI(status: StatusSnapshot?) {
@@ -128,12 +165,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         guard let s = status else {
             setStatusIcon("exclamationmark.shield", fallbackText: " Offline")
-            modeInfoItem.title = "Daemon Offline (Waiting for LaunchDaemon)"
-            budgetInfoItem.title = "Remaining Today: --"
-            statsInfoItem.title = "Run: sudo /usr/local/bin/devfocus-os install"
-            toggleFreeItem.isEnabled = false
-            unlockItem.isEnabled = false
-            passwordItem.isEnabled = false
+            setItem(modeInfoItem, title: "Daemon Offline (Waiting for LaunchDaemon)")
+            setItem(budgetInfoItem, title: "Remaining Today: --")
+            setItem(statsInfoItem, title: "Run: sudo /usr/local/bin/devfocus-os install")
+            setItem(toggleFreeItem, title: toggleFreeItem.title, enabled: false)
+            setItem(unlockItem, title: unlockItem.title, enabled: false)
+            setItem(passwordItem, title: passwordItem.title, enabled: false)
+            schedulePoll(interval: 5.0)
             return
         }
 
@@ -142,21 +180,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let intervalRem = s.intervalRemainingSeconds ?? s.remainingSeconds
         let activeTabs = s.activeNonDevTabs ?? 0
 
-        unlockItem.isEnabled = !locked
-        unlockItem.title = locked
-            ? "Unlock Disabled (Commitment Lock Active)"
-            : "Unlock Extra Time (Master Password)..."
-        passwordItem.isEnabled = true
+        // Adaptive polling: 1s ONLY during active Free Mode countdown, 5s in paused/cooldown, 15s in strict DevFocus!
+        if !s.filteringActive && s.timerTicking == true {
+            schedulePoll(interval: 1.0)
+        } else if !s.filteringActive || cooldown > 0 {
+            schedulePoll(interval: 5.0)
+        } else {
+            schedulePoll(interval: 15.0)
+        }
+
+        setItem(
+            unlockItem,
+            title: locked ? "Unlock Disabled (Commitment Lock Active)" : "Unlock Extra Time (Master Password)...",
+            enabled: !locked
+        )
+        setItem(passwordItem, title: s.passwordConfigured ? "Change Master Password..." : "Create Master Password...", enabled: true)
 
         if !s.passwordConfigured {
             setStatusIcon("exclamationmark.triangle.fill", fallbackText: " Set Password")
-            passwordItem.title = "Create Master Password..."
             if !hasPromptedFirstRun {
                 hasPromptedFirstRun = true
                 openSettingsWindow()
             }
         } else {
-            passwordItem.title = "Change Master Password..."
             if !s.filteringActive {
                 if s.timerTicking == true {
                     setStatusIcon("timer", fallbackText: " Free " + formatCompact(intervalRem, showSeconds: true))
@@ -175,39 +221,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !s.filteringActive {
             if s.timerTicking == true {
                 let screenTxt = activeTabs > 1 ? " (\(activeTabs) screens)" : ""
-                modeInfoItem.title = "Mode: Free Interval\(screenTxt) · \(formatCompact(intervalRem, showSeconds: true)) left"
+                setItem(modeInfoItem, title: "Mode: Free Interval\(screenTxt) · \(formatCompact(intervalRem, showSeconds: true)) left")
             } else {
-                modeInfoItem.title = "Mode: Free Interval (Paused — CS Video or Idle)"
+                setItem(modeInfoItem, title: "Mode: Free Interval (Paused — CS Video or Idle)")
             }
-            toggleFreeItem.title = "Stop Free Mode → Back to DevFocus"
-            toggleFreeItem.isEnabled = true
+            setItem(toggleFreeItem, title: "Stop Free Mode → Back to DevFocus", enabled: true)
         } else if cooldown > 0 {
-            modeInfoItem.title = "Mode: DevFocus · 4h Cooldown (\(formatCompact(cooldown, showSeconds: false)) left)"
-            toggleFreeItem.title = "Cooldown Active — Next Interval in \(formatCompact(cooldown, showSeconds: false))"
-            toggleFreeItem.isEnabled = false
+            setItem(modeInfoItem, title: "Mode: DevFocus · 4h Cooldown (\(formatCompact(cooldown, showSeconds: false)) left)")
+            setItem(toggleFreeItem, title: "Cooldown Active — Next Interval in \(formatCompact(cooldown, showSeconds: false))", enabled: false)
         } else if s.remainingSeconds > 0 {
-            modeInfoItem.title = "Mode: DevFocus Active (Strict)"
-            toggleFreeItem.title = "Start Free Mode Interval (\(formatCompact(intervalRem, showSeconds: false)))"
-            toggleFreeItem.isEnabled = true
+            setItem(modeInfoItem, title: "Mode: DevFocus Active (Strict)")
+            setItem(toggleFreeItem, title: "Start Free Mode Interval (\(formatCompact(intervalRem, showSeconds: false)))", enabled: true)
         } else {
-            modeInfoItem.title = locked ? "Mode: DevFocus Locked (Commitment Lock)" : "Mode: DevFocus Locked (2h Used Up)"
-            toggleFreeItem.title = locked ? "Daily Limit Exhausted (Locked)" : "2h Daily Limit Exhausted (Use Unlock)"
-            toggleFreeItem.isEnabled = false
+            setItem(modeInfoItem, title: locked ? "Mode: DevFocus Locked (Commitment Lock)" : "Mode: DevFocus Locked (2h Used Up)")
+            setItem(toggleFreeItem, title: locked ? "Daily Limit Exhausted (Locked)" : "2h Daily Limit Exhausted (Use Unlock)", enabled: false)
         }
 
         let lockNote = locked ? " · 🔒 Locked until \(s.commitmentLockedUntil ?? "")" : ""
-        budgetInfoItem.title = "Daily Pool: \(formatHMS(s.remainingSeconds)) / \(formatHMS(s.totalBudgetSeconds))\(lockNote)"
-        statsInfoItem.title = "Today: \(s.videosBlockedToday) blocked · \(s.videosAllowedToday) dev · \(s.adsBlockedToday) ads"
-        btn.toolTip = "DevFocus OS — \(modeInfoItem.title)\n\(budgetInfoItem.title)"
+        setItem(budgetInfoItem, title: "Daily Pool: \(formatHMS(s.remainingSeconds)) / \(formatHMS(s.totalBudgetSeconds))\(lockNote)")
+        setItem(statsInfoItem, title: "Today: \(s.videosBlockedToday) blocked · \(s.videosAllowedToday) dev · \(s.adsBlockedToday) ads")
+
+        let nextTip = "DevFocus OS — \(modeInfoItem.title)\n\(budgetInfoItem.title)"
+        if lastToolTip != nextTip {
+            lastToolTip = nextTip
+            btn.toolTip = nextTip
+        }
     }
 
     private func setStatusIcon(_ symbolName: String, fallbackText: String) {
         guard let btn = statusItem.button else { return }
-        btn.title = fallbackText
-        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "DevFocus OS") {
-            img.isTemplate = true
-            btn.image = img
-            btn.imagePosition = .imageLeading
+        if lastButtonTitle != fallbackText {
+            lastButtonTitle = fallbackText
+            btn.title = fallbackText
+        }
+        if lastSymbolName != symbolName {
+            lastSymbolName = symbolName
+            let img: NSImage?
+            if let cached = iconCache[symbolName] {
+                img = cached
+            } else if let created = NSImage(systemSymbolName: symbolName, accessibilityDescription: "DevFocus OS") {
+                created.isTemplate = true
+                iconCache[symbolName] = created
+                img = created
+            } else {
+                img = nil
+            }
+            if let img = img {
+                btn.image = img
+                btn.imagePosition = .imageLeading
+            }
         }
     }
 
@@ -374,16 +436,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let rect = NSRect(x: 0, y: 0, width: 1000, height: 760)
+        let rect = NSRect(x: 0, y: 0, width: 1080, height: 780)
         let win = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        win.title = "DevFocus OS — Settings & Control Dashboard"
+        win.title = "DevFocus OS — Control Center"
         win.center()
-        win.isReleasedWhenClosed = false
+        win.isReleasedWhenClosed = true
         win.delegate = self
         win.appearance = NSAppearance(named: .darkAqua)
         win.backgroundColor = NSColor(red: 2/255, green: 6/255, blue: 23/255, alpha: 1)

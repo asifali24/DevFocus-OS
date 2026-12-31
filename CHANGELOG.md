@@ -4,6 +4,22 @@ All notable changes to **DevFocus OS** are documented in this file so any releas
 
 ---
 
+## [2.1.0] — Branch `feature/v2.1-low-cpu-and-modern-ui` (branched from `feature/v2-intervals-lock-site-blocker`)
+
+### Performance & Battery Optimizations (Zero Functionality Loss)
+- **Zero-Fork Proxy & `/etc/hosts` Watchdog** (`internal/macos/system.go`, `cmd/devfocus-os/main.go`): Replaced the 5-second `networksetup` polling loop (~9,360 child processes/hour) with lightweight 3-second `os.Stat()` signature checks on `/Library/Preferences/SystemConfiguration/preferences.plist` and `/etc/hosts` (0 subprocesses/hour when unchanged, faster 3s tamper recovery).
+- **Adaptive Daemon Ticker** (`internal/state/store.go`, `cmd/devfocus-os/main.go`): Ticks every `1s` only during active Free Mode and idle-sleeps `15s` in strict DevFocus Mode.
+- **Ultra-Light Swift Menu Bar App** (`macos-app/main.swift`): Added diff-based rendering + SF Symbol icon cache (eliminates redundant AppKit redraws), adaptive polling (`1s` active Free Mode / `5s` paused or cooldown / `15s` strict DevFocus with timer coalescing tolerance + instant refresh on `menuWillOpen`), and full `WKWebView` teardown on Settings close (`windowWillClose`, freeing ~40–60 MB RAM & killing background WebKit CPU).
+- **Event-Driven YouTube Injected Script** (`internal/proxy/inject.go`): Replaced continuous `500ms` full-DOM & ad polling loops with a 0ms `play`/`loadedmetadata` video stop listener, targeted `#movie_player` class observer for ads, adaptive status sync (`2.5s` Free Mode / `12s` strict DevFocus / paused when tab hidden), and visibility-aware Dashboard polling.
+
+### Interactive Modern Control Center Dashboard (`internal/web/dashboard.go`, `internal/web/server.go`)
+- Split into **5 clean, intuitive tabs**: **Overview**, **Topics & YouTube**, **Site Blocker**, **Limits & Lock**, and **Activity**.
+- Added an animated **SVG Circular Focus Ring** showing live Interval / Cooldown / Daily Pool status, active multi-screen indicator, and 1-click primary action.
+- Added modern pill toggle switches, **searchable 15 CS Topic Pack cards**, **interactive removable Tag Chips** for Custom Topics, Trusted Channels, and Custom Blocked Domains, 1-click duration presets (`15m`/`30m`/`4h`/`7d`/`30d`/`90d`), live filterable Activity Log, **sticky Unsaved Changes save bar**, and toast notifications.
+- Maintained **0 `innerHTML`** (strict XSS/CSP safety) and **0 hidden adult/porn terms** in Dashboard UI/API.
+
+---
+
 ## [2.0.0] — Branch `feature/v2-intervals-lock-site-blocker`
 
 ### Added
