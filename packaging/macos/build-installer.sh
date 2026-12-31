@@ -116,6 +116,9 @@ hdiutil create \
   -format UDZO \
   "$DMG_OUT"
 
+# Clean up staging directory so macOS Spotlight does not index a duplicate DevFocus OS.app
+rm -rf "$BUILD_DIR"
+
 echo ""
 echo "✓ Installer artifacts built successfully:"
 ls -lh "$PKG_OUT" "$DMG_OUT"
