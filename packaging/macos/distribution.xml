@@ -15,5 +15,5 @@
   <choice id="com.asif.devfocus-os.pkg" visible="false">
     <pkg-ref id="com.asif.devfocus-os.pkg"/>
   </choice>
-  <pkg-ref id="com.asif.devfocus-os.pkg" version="2.1.1" onConclusion="none">DevFocus-OS-component.pkg</pkg-ref>
+  <pkg-ref id="com.asif.devfocus-os.pkg" version="2.1.2" onConclusion="none">DevFocus-OS-component.pkg</pkg-ref>
 </installer-gui-script>

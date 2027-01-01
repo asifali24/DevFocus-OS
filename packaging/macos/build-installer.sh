@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${VERSION:-2.1.1}"
+VERSION="${VERSION:-2.1.2}"
 PKG_ID="com.asif.devfocus-os.pkg"
 
 BUILD_DIR="$ROOT_DIR/build/pkg"
@@ -13,7 +13,7 @@ DMG_STAGE="$BUILD_DIR/dmg"
 APP_BUNDLE="$PAYLOAD_DIR/Applications/DevFocus OS.app"
 
 rm -rf "$BUILD_DIR" "$DIST_DIR"
-mkdir -p "$PAYLOAD_DIR/usr/local/bin" "$APP_BUNDLE/Contents/MacOS" "$SCRIPTS_DIR" "$DIST_DIR" "$DMG_STAGE"
+mkdir -p "$PAYLOAD_DIR/usr/local/bin" "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$SCRIPTS_DIR" "$DIST_DIR" "$DMG_STAGE"
 
 echo "==> 1/6 Building Universal Go daemon binary (arm64 + amd64)..."
 cd "$ROOT_DIR"
@@ -44,6 +44,9 @@ else
 fi
 chmod 755 "$APP_BUNDLE/Contents/MacOS/DevFocusOSMenuBar"
 cp "$ROOT_DIR/macos-app/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [ -f "$ROOT_DIR/macos-app/AppIcon.icns" ]; then
+  cp "$ROOT_DIR/macos-app/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+fi
 
 # Ad-hoc sign the app bundle so macOS accepts it cleanly on Apple Silicon
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true

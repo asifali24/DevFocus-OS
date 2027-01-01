@@ -6,6 +6,7 @@ const dashboardHTML = `<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>DevFocus OS — Control Center</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2338bdf8'/%3E%3Cstop offset='1' stop-color='%2322c55e'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='15' fill='%230b1528'/%3E%3Cpath d='M32 10L51 17V34C51 44 42 51 32 55C22 51 13 44 13 34V17Z' fill='url(%23g)'/%3E%3Cpath d='M25 27L20 32L25 37M39 27L44 32L39 37M34 25L30 39' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E" />
 <style>
   :root {
     --bg: #050914;
@@ -38,9 +39,9 @@ const dashboardHTML = `<!DOCTYPE html>
   .topbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
   .brand { display: flex; align-items: center; gap: 12px; }
   .logo {
-    width: 42px; height: 42px; border-radius: 12px; display: flex; align-items: center; justify-content: center;
-    background: linear-gradient(135deg, #0284c7, #22c55e); font-size: 20px;
-    box-shadow: 0 8px 24px rgba(2, 132, 199, 0.32);
+    width: 44px; height: 44px; border-radius: 12px; display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(135deg, #0f1d36, #040915); border: 1px solid rgba(56, 189, 248, 0.38);
+    box-shadow: 0 8px 24px rgba(2, 132, 199, 0.28);
   }
   .brand-title { font-size: 21px; font-weight: 800; letter-spacing: -0.02em; }
   .brand-sub { font-size: 12px; color: var(--muted); }
@@ -237,7 +238,18 @@ const dashboardHTML = `<!DOCTYPE html>
 <div class="app">
   <header class="topbar">
     <div class="brand">
-      <div class="logo">🛡</div>
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 64 64" width="38" height="38" style="display:block;">
+          <defs>
+            <linearGradient id="brandG" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#38bdf8" />
+              <stop offset="1" stop-color="#22c55e" />
+            </linearGradient>
+          </defs>
+          <path d="M32 8L52 15.5V34C52 44.5 42.5 52 32 56C21.5 52 12 44.5 12 34V15.5Z" fill="url(#brandG)" />
+          <path d="M24.5 26.5L19 32L24.5 37.5M39.5 26.5L45 32L39.5 37.5M34.2 24.5L29.8 39.5" stroke="#fff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+        </svg>
+      </div>
       <div>
         <div class="brand-title">DevFocus OS</div>
         <div class="brand-sub">OS-Level YouTube Focus · Intervals · Website Blocker · All Browsers</div>

@@ -4,6 +4,15 @@ All notable changes to **DevFocus OS** are documented in this file so any releas
 
 ---
 
+## [2.1.2] — Branch `feature/v2.1-low-cpu-and-modern-ui`
+
+### Added
+- **Custom Retina macOS App Icon & Dashboard Vector Branding** (`macos-app/AppIcon.icns`, `macos-app/Info.plist`, `packaging/macos/build-installer.sh`, `internal/web/dashboard.go`):
+  - Added full-resolution (`16×16` to `512×512@2x`) squircle shield + `</>` macOS app icon (`AppIcon.icns`) bundled into `/Applications/DevFocus OS.app` so DevFocus OS displays a crisp custom icon in Finder, Spotlight, Applications, Login Items, and dialogs.
+  - Added matching inline SVG vector logo and browser tab favicon in the Control Center Dashboard.
+
+---
+
 ## [2.1.1] — Branch `feature/v2.1-low-cpu-and-modern-ui`
 
 ### Fixed
