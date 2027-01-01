@@ -47,6 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private let modeInfoItem = NSMenuItem(title: "Connecting to DevFocus OS...", action: nil, keyEquivalent: "")
     private let budgetInfoItem = NSMenuItem(title: "Remaining Today: --:--:--", action: nil, keyEquivalent: "")
     private let statsInfoItem = NSMenuItem(title: "Today: 0 blocked · 0 dev · 0 ads", action: nil, keyEquivalent: "")
+    private let loginItemsFixItem = NSMenuItem(title: "Fix Auto-Start: Open Login Items Settings...", action: #selector(openLoginItemsSettings), keyEquivalent: "")
     private let toggleFreeItem = NSMenuItem(title: "Start Free / Other Mode", action: #selector(toggleFreeMode), keyEquivalent: "f")
     private let unlockItem = NSMenuItem(title: "Unlock Extra Time (Master Password)...", action: #selector(showUnlockDialog), keyEquivalent: "u")
     private let passwordItem = NSMenuItem(title: "Change Master Password...", action: #selector(showPasswordDialog), keyEquivalent: "p")
@@ -118,6 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         budgetInfoItem.isEnabled = false
         statsInfoItem.isEnabled = false
 
+        loginItemsFixItem.target = self
+        loginItemsFixItem.isHidden = true
         toggleFreeItem.target = self
         unlockItem.target = self
         passwordItem.target = self
@@ -127,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(modeInfoItem)
         menu.addItem(budgetInfoItem)
         menu.addItem(statsInfoItem)
+        menu.addItem(loginItemsFixItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(toggleFreeItem)
         menu.addItem(unlockItem)
@@ -165,15 +169,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         guard let s = status else {
             setStatusIcon("exclamationmark.shield", fallbackText: " Offline")
-            setItem(modeInfoItem, title: "Daemon Offline (Waiting for LaunchDaemon)")
-            setItem(budgetInfoItem, title: "Remaining Today: --")
-            setItem(statsInfoItem, title: "Run: sudo /usr/local/bin/devfocus-os install")
+            setItem(modeInfoItem, title: "Daemon Offline (Enable in Login Items)")
+            setItem(budgetInfoItem, title: "System Settings → General → Login Items")
+            setItem(statsInfoItem, title: "Turn ON DevFocus OS under Allow in Background")
+            loginItemsFixItem.isHidden = false
             setItem(toggleFreeItem, title: toggleFreeItem.title, enabled: false)
             setItem(unlockItem, title: unlockItem.title, enabled: false)
             setItem(passwordItem, title: passwordItem.title, enabled: false)
             schedulePoll(interval: 5.0)
             return
         }
+
+        loginItemsFixItem.isHidden = true
 
         let locked = s.commitmentLocked ?? false
         let cooldown = s.cooldownRemainingSeconds ?? 0
@@ -463,6 +470,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         self.settingsWindow = win
         self.webView = wv
+    }
+
+    @objc private func openLoginItemsSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openYouTube() {

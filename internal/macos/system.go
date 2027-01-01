@@ -52,9 +52,20 @@ func ListActiveNetworkServices() ([]string, error) {
 	return services, nil
 }
 
-// EnsureAutoProxy configures macOS Auto Proxy Configuration (PAC) so ONLY YouTube routes
-// through the local filter while all other internet traffic goes DIRECT (never breaks general internet).
+// EnsureAutoProxy configures macOS Auto Proxy Configuration (PAC) so ONLY YouTube and blocked sites
+// route through the local filter while all other internet traffic goes DIRECT.
 func EnsureAutoProxy(pacURL string) error {
+	return configureAutoProxy(pacURL, false)
+}
+
+// RefreshAutoProxy forces macOS configd to broadcast a ProxyConfigurationChanged event (off -> on)
+// ONCE on daemon startup or site-blocklist change so already-open browsers (Chrome/Safari/Arc)
+// immediately drop cached "PAC failed -> DIRECT" state and reload /proxy.pac without restarting!
+func RefreshAutoProxy(pacURL string) error {
+	return configureAutoProxy(pacURL, true)
+}
+
+func configureAutoProxy(pacURL string, forceRefresh bool) error {
 	services, err := ListActiveNetworkServices()
 	if err != nil {
 		return err
@@ -63,7 +74,10 @@ func EnsureAutoProxy(pacURL string) error {
 		// Clean up any legacy global HTTP/HTTPS proxy pointing to our localhost port
 		disableLegacyLocalProxy(svc)
 
-		if !isAutoProxyConfigured(svc, pacURL) {
+		if forceRefresh || !isAutoProxyConfigured(svc, pacURL) {
+			if forceRefresh {
+				_ = exec.Command("/usr/sbin/networksetup", "-setautoproxystate", svc, "off").Run()
+			}
 			_ = exec.Command("/usr/sbin/networksetup", "-setautoproxyurl", svc, pacURL).Run()
 			_ = exec.Command("/usr/sbin/networksetup", "-setautoproxystate", svc, "on").Run()
 		}
@@ -152,6 +166,8 @@ func InstallLaunchDaemon(binaryPath, dataDir, proxyAddr, controlAddr string) err
 <dict>
   <key>Label</key>
   <string>%s</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>com.asif.devfocus-os.ui</string>
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>
@@ -192,7 +208,8 @@ func InstallLaunchDaemon(binaryPath, dataDir, proxyAddr, controlAddr string) err
 		return fmt.Errorf("write LaunchDaemon plist: %w", err)
 	}
 
-	// 3. Bootstrap with retry (handles transient launchd EIO during rapid upgrades)
+	// 3. Explicitly enable & bootstrap with retry (handles transient launchd EIO during rapid upgrades)
+	_ = exec.Command("/bin/launchctl", "enable", "system/"+LaunchDaemonLabel).Run()
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
 		out, err := exec.Command("/bin/launchctl", "bootstrap", "system", LaunchDaemonPlist).CombinedOutput()

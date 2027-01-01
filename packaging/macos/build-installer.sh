@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-VERSION="${VERSION:-2.1.0}"
+VERSION="${VERSION:-2.1.1}"
 PKG_ID="com.asif.devfocus-os.pkg"
 
 BUILD_DIR="$ROOT_DIR/build/pkg"
@@ -23,6 +23,8 @@ lipo -create -output "$PAYLOAD_DIR/usr/local/bin/devfocus-os" \
   "$BUILD_DIR/devfocus-os-arm64" \
   "$BUILD_DIR/devfocus-os-amd64"
 chmod 755 "$PAYLOAD_DIR/usr/local/bin/devfocus-os"
+# Ad-hoc sign with explicit bundle-style identifier so macOS Login Items shows com.asif.devfocus-os instead of a.out
+codesign --force --sign - --identifier com.asif.devfocus-os "$PAYLOAD_DIR/usr/local/bin/devfocus-os" >/dev/null 2>&1 || true
 
 echo "==> 2/6 Building native macOS Menu Bar GUI app (DevFocus OS.app)..."
 swiftc -swift-version 5 -O -target arm64-apple-macosx13.0 \

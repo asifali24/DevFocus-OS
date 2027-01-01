@@ -102,14 +102,21 @@ func runDaemon(args []string) {
 	}
 
 	controlHandler := web.New(store, pAddr, cAddr)
+	pacURL := "http://" + cAddr + "/proxy.pac"
 	if !*devMode && os.Geteuid() == 0 {
 		syncHosts := func() {
 			if err := blocker.SyncEtcHosts(store.Config().Sites); err != nil {
 				log.Printf("Warning: /etc/hosts site-blocker sync failed: %v", err)
 			}
+			// Re-broadcast PAC when blocked sites change so open browsers pick up new domains immediately
+			if store.Config().EnforceSystemProxy {
+				_ = macos.RefreshAutoProxy(pacURL)
+			}
 		}
 		controlHandler.SetOnConfigSaved(syncHosts)
-		syncHosts()
+		if err := blocker.SyncEtcHosts(store.Config().Sites); err != nil {
+			log.Printf("Warning: initial /etc/hosts site-blocker sync failed: %v", err)
+		}
 	}
 	proxyHandler := proxy.New(store, ca, controlHandler)
 
@@ -147,10 +154,9 @@ func runDaemon(args []string) {
 	}()
 
 	// Zero-fork macOS Proxy (PAC) & /etc/hosts Watchdog:
-	// Uses lightweight stat() checks every 3s (0 subprocesses/hr when unchanged!) and immediately re-enforces
-	// PAC or /etc/hosts if network preferences or /etc/hosts are modified.
+	// Forces a one-time PAC refresh on startup so already-open browsers reload /proxy.pac immediately,
+	// then uses lightweight stat() checks every 3s (0 subprocesses/hr when unchanged!).
 	if !*devMode && cfg.EnforceSystemProxy {
-		pacURL := "http://" + cAddr + "/proxy.pac"
 		go func() {
 			_ = macos.WaitForDaemonHealthy(pAddr, cAddr, 10*time.Second)
 			lastProxyErr := ""
@@ -158,8 +164,14 @@ func runDaemon(args []string) {
 			var lastHostsMtime, lastHostsSize int64
 			lastFullCheck := time.Time{}
 
-			applyPAC := func() {
-				if err := macos.EnsureAutoProxy(pacURL); err != nil {
+			applyPAC := func(forceRefresh bool) {
+				var err error
+				if forceRefresh {
+					err = macos.RefreshAutoProxy(pacURL)
+				} else {
+					err = macos.EnsureAutoProxy(pacURL)
+				}
+				if err != nil {
 					if err.Error() != lastProxyErr {
 						log.Printf("PAC proxy watchdog waiting on network services: %v", err)
 						lastProxyErr = err.Error()
@@ -182,7 +194,8 @@ func runDaemon(args []string) {
 				lastHostsMtime, lastHostsSize, _ = macos.FileSignature(blocker.EtcHostsPath)
 			}
 
-			applyPAC()
+			// Force refresh ONCE on startup so any browser opened before daemon startup drops cached DIRECT state!
+			applyPAC(true)
 			applyHosts()
 
 			ticker := time.NewTicker(3 * time.Second)
@@ -193,8 +206,10 @@ func runDaemon(args []string) {
 					return
 				case <-ticker.C:
 					nm, ns, netOK := macos.FileSignature(macos.SystemConfigPlistPath)
-					if lastProxyErr != "" || !netOK || nm != lastNetMtime || ns != lastNetSize || time.Since(lastFullCheck) >= 10*time.Minute {
-						applyPAC()
+					if lastProxyErr != "" {
+						applyPAC(true)
+					} else if !netOK || nm != lastNetMtime || ns != lastNetSize || time.Since(lastFullCheck) >= 10*time.Minute {
+						applyPAC(false)
 					}
 					if os.Geteuid() == 0 {
 						hm, hs, hostsOK := macos.FileSignature(blocker.EtcHostsPath)

@@ -21,10 +21,12 @@ echo "=== DevFocus OS postinstall started: $(date) ==="
 
 chmod 755 "$BIN"
 chown root:wheel "$BIN"
+xattr -d com.apple.quarantine "$BIN" >/dev/null 2>&1 || true
 
 if [ -d "$APP" ]; then
   chown -R root:wheel "$APP"
   chmod 755 "$APP/Contents/MacOS/DevFocusOSMenuBar"
+  xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1 || true
 fi
 
 CONSOLE_USER=$(stat -f "%Su" /dev/console 2>/dev/null || echo "")
@@ -85,6 +87,8 @@ cat > "$TMP_PLIST" <<'EOF'
 <dict>
   <key>Label</key>
   <string>com.asif.devfocus-os.ui</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>com.asif.devfocus-os.ui</string>
   <key>ProgramArguments</key>
   <array>
     <string>/Applications/DevFocus OS.app/Contents/MacOS/DevFocusOSMenuBar</string>
@@ -107,6 +111,7 @@ mv "$TMP_PLIST" "$AGENT_PLIST"
 # Start the Menu Bar GUI immediately for the logged-in user
 sleep 1
 if [ -n "$CONSOLE_UID" ]; then
+  /bin/launchctl enable "gui/$CONSOLE_UID/$AGENT_LABEL" >/dev/null 2>&1 || true
   /bin/launchctl bootout "gui/$CONSOLE_UID/$AGENT_LABEL" >/dev/null 2>&1 || true
   /bin/launchctl bootstrap "gui/$CONSOLE_UID" "$AGENT_PLIST" >/dev/null 2>&1 || \
     /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/open "$APP" >/dev/null 2>&1 || true

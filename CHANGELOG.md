@@ -4,6 +4,17 @@ All notable changes to **DevFocus OS** are documented in this file so any releas
 
 ---
 
+## [2.1.1] — Branch `feature/v2.1-low-cpu-and-modern-ui`
+
+### Fixed
+- **macOS Boot Auto-Start Reliability** (`internal/macos/system.go`, `packaging/macos/scripts/postinstall`, `packaging/macos/build-installer.sh`, `macos-app/main.swift`):
+  - Added `<key>AssociatedBundleIdentifiers</key><string>com.asif.devfocus-os.ui</string>` to both LaunchDaemon and LaunchAgent plists, signed `/usr/local/bin/devfocus-os` with identifier `com.asif.devfocus-os` (replacing `a.out`), stripped `com.apple.quarantine`, and added explicit `launchctl enable` so macOS Login Items groups DevFocus OS cleanly under **DevFocus OS** instead of **Unknown Developer**.
+  - Added a 1-click **"Fix Auto-Start: Open Login Items Settings..."** shortcut in the Menu Bar whenever the daemon is Offline.
+- **Instant Browser PAC Pickup After Boot / Settings Change** (`internal/macos/system.go`, `cmd/devfocus-os/main.go`):
+  - Added `RefreshAutoProxy` (one-time `off` → `on` PAC re-broadcast on daemon startup and blocked-site updates) so Chrome/Safari/Arc windows opened before the daemon starts immediately drop stale cached `DIRECT` / HTTP/3 QUIC state and load `/proxy.pac` without requiring a browser restart.
+
+---
+
 ## [2.1.0] — Branch `feature/v2.1-low-cpu-and-modern-ui` (branched from `feature/v2-intervals-lock-site-blocker`)
 
 ### Performance & Battery Optimizations (Zero Functionality Loss)
